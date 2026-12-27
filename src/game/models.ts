@@ -1,0 +1,2457 @@
+import * as THREE from 'three';
+import {
+  createAnimeCharMaterial,
+  createBarrierTexture,
+  createContactShadowTexture,
+  createDeckBottomTexture,
+  createDeckGripTexture,
+  createHairTexture,
+  createHeadWrapTexture,
+  createHoodieTexture,
+  createOutlineMaterial,
+  createShortsTexture,
+  createSneakerTexture,
+  createToriiPlaqueTexture,
+  createWindbreakerTexture,
+} from './shaders';
+import type { TrackPalette } from './types';
+
+// Exact vertical skateboard stack constants (NO magic guessed numbers!)
+export const WHEEL_RADIUS = 0.032;
+export const TRUCK_HEIGHT = 0.055;
+export const DECK_THICKNESS = 0.016;
+export const DECK_BOT_Y = WHEEL_RADIUS * 2 + TRUCK_HEIGHT; // 0.119 m
+export const DECK_TOP_Y = DECK_BOT_Y + DECK_THICKNESS;     // 0.135 m
+const TRUCK_OFFSET_Z = 0.215;
+const FOOT_BOLT_Z = 0.195;
+const THIGH_LEN = 0.37;
+const SHIN_LEN = 0.36;
+const ANKLE_HEIGHT = 0.062; // sole bottom sits at exact y = 0.000 in characterGroup!
+
+// Reusable module-scope math helpers (zero GC inside animation loop!)
+const _worldUp = new THREE.Vector3(0, 1, 0);
+const _hipL = new THREE.Vector3();
+const _hipR = new THREE.Vector3();
+const _ankleL = new THREE.Vector3();
+const _ankleR = new THREE.Vector3();
+const _ikToAnkle = new THREE.Vector3();
+const _ikDir = new THREE.Vector3();
+const _ikFwd = new THREE.Vector3();
+const _ikBackRef = new THREE.Vector3();
+const _ikRight = new THREE.Vector3();
+const _ikPole = new THREE.Vector3();
+const _ikKnee = new THREE.Vector3();
+const _ikUp = new THREE.Vector3();
+const _ikBack = new THREE.Vector3();
+const _ikMat = new THREE.Matrix4();
+const _ikShinQ = new THREE.Quaternion();
+const _ikFootQ = new THREE.Quaternion();
+
+export interface HairStrand {
+  pivot: THREE.Group;
+  basePitch: number;
+  baseRoll: number;
+  baseYaw: number;
+  sideOffset: number;
+  phase: number;
+  swayScale: number;
+}
+
+export interface SkaterRig {
+  root: THREE.Group;         // skaterRoot positioned at exactRoadSurfaceY
+  bodyPivot: THREE.Group;    // alias to leanPivot (used by invuln blink & tilt)
+  leanPivot: THREE.Group;    // shared carve/tilt container around asphalt contact line y=0
+  boardPivot: THREE.Group;   // boardGroup sitting flush at y=0 (wheel bottoms = exact y=0.0)
+  boardMesh: THREE.Group;    // spinning trick pivot inside boardGroup
+  characterGroup: THREE.Group; // sibling inside leanPivot, locked at y = DECK_TOP_Y + flipGap
+  wheels: THREE.Mesh[];
+  hips: THREE.Group;
+  torso: THREE.Group;
+  head: THREE.Group;
+  hairStrands: HairStrand[];
+  leftUpperArm: THREE.Group;
+  leftForearm: THREE.Group;
+  rightUpperArm: THREE.Group;
+  rightForearm: THREE.Group;
+  leftThigh: THREE.Group;
+  leftShin: THREE.Group;
+  leftFoot: THREE.Group;
+  rightThigh: THREE.Group;
+  rightShin: THREE.Group;
+  rightFoot: THREE.Group;
+  shadow: THREE.Mesh;
+  animMaterials: THREE.ShaderMaterial[];
+  wasAirborne: boolean;
+  landingSquash: number;
+  updatePalette: (pal: TrackPalette) => void;
+  dispose: () => void;
+}
+
+export interface SkaterPoseInput {
+  time: number;
+  speedNorm: number;     // 0..1.2
+  steer: number;         // -1..1
+  tucking: boolean;
+  sliding: boolean;
+  slideDir: number;      // -1..1
+  airborne: boolean;
+  airProgress: number;   // 0..1
+  trickType: 'none' | 'kickflip' | 'varial';
+  victory: boolean;
+  heightAboveRoad: number;
+}
+
+function setOrderYXZ(obj: THREE.Object3D): void {
+  obj.rotation.order = 'YXZ';
+}
+
+// Smooth exponential damping (frame-rate independent, never explodes on frame drops!)
+function expDamp(cur: number, target: number, speed: number, dt: number): number {
+  const alpha = 1 - Math.exp(-speed * dt);
+  return cur + (target - cur) * alpha;
+}
+
+// Attach ultra-thin, polygonOffset-protected inverted-hull outline strictly on closed convex hulls
+function addClosedOutline(mesh: THREE.Mesh, outlineMat: THREE.ShaderMaterial): void {
+  const ol = new THREE.Mesh(mesh.geometry, outlineMat);
+  ol.castShadow = false;
+  ol.receiveShadow = false;
+  mesh.add(ol);
+}
+
+// High-segment LatheGeometry with guaranteed OUTWARD normals & upright UVs (bottom y -> top y!)
+function makeLatheSegment(
+  radii: Array<[number, number]>,
+  radialSegs = 26,
+  scaleX = 1,
+  scaleZ = 1
+): THREE.BufferGeometry {
+  const pts = radii.map(([r, y]) => new THREE.Vector2(Math.max(0.002, r), y));
+  if (pts.length >= 2 && pts[0].y > pts[pts.length - 1].y) {
+    pts.reverse();
+  }
+  const geo = new THREE.LatheGeometry(pts, radialSegs);
+  if (scaleX !== 1 || scaleZ !== 1) geo.scale(scaleX, 1, scaleZ);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// Closed single-sided tapered sculpted hair lock along CatmullRomCurve3 (zero double-sided flicker!)
+function makeTaperedHairTube(
+  points: THREE.Vector3[],
+  radiusStart: number,
+  radiusMid: number,
+  radiusTip: number,
+  flatX = 1.0,
+  flatZ = 0.65,
+  tubularSegs = 14,
+  radialSegs = 12
+): THREE.BufferGeometry {
+  const curve = new THREE.CatmullRomCurve3(points);
+  const frames = curve.computeFrenetFrames(tubularSegs, false);
+  const pos = new Float32Array((tubularSegs + 1) * (radialSegs + 1) * 3);
+  const uv = new Float32Array((tubularSegs + 1) * (radialSegs + 1) * 2);
+  const idx: number[] = [];
+
+  for (let i = 0; i <= tubularSegs; i++) {
+    const t = i / tubularSegs;
+    const center = curve.getPointAt(t);
+    const N = frames.normals[i];
+    const B = frames.binormals[i];
+    // Smooth tapered anime lock profile (full upper body -> crisp tapered point)
+    let rad: number;
+    if (t < 0.35) {
+      rad = THREE.MathUtils.lerp(radiusStart, radiusMid, t / 0.35);
+    } else {
+      const k = (t - 0.35) / 0.65;
+      rad = Math.max(radiusTip, radiusMid * Math.pow(Math.max(0, 1 - k), 1.15));
+    }
+
+    for (let j = 0; j <= radialSegs; j++) {
+      const v = j / radialSegs;
+      const ang = v * Math.PI * 2;
+      const ca = Math.cos(ang) * rad * flatX;
+      const sa = Math.sin(ang) * rad * flatZ;
+      const k = (i * (radialSegs + 1) + j) * 3;
+      pos[k] = center.x + N.x * ca + B.x * sa;
+      pos[k + 1] = center.y + N.y * ca + B.y * sa;
+      pos[k + 2] = center.z + N.z * ca + B.z * sa;
+      const u = (i * (radialSegs + 1) + j) * 2;
+      uv[u] = v;
+      uv[u + 1] = 1 - t; // canvas top (root) -> bottom (tip)
+    }
+
+    if (i < tubularSegs) {
+      for (let j = 0; j < radialSegs; j++) {
+        const a = i * (radialSegs + 1) + j;
+        const b = a + 1;
+        const c = a + (radialSegs + 1);
+        const d = c + 1;
+        idx.push(a, b, c, b, d, c);
+      }
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// 2-Bone Analytic IK Solver locking sneakers 100% flush onto front & rear skateboard truck bolts!
+function solveLegIK(
+  thigh: THREE.Group,
+  shin: THREE.Group,
+  foot: THREE.Group,
+  hipPos: THREE.Vector3,
+  ankleTarget: THREE.Vector3,
+  facingYaw: number,
+  footYaw: number,
+  side: -1 | 1
+): void {
+  _ikToAnkle.subVectors(ankleTarget, hipPos);
+  const rawDist = _ikToAnkle.length();
+  const maxReach = THIGH_LEN + SHIN_LEN - 0.012;
+  const dist = THREE.MathUtils.clamp(rawDist, 0.24, maxReach);
+  if (rawDist > 1e-5) _ikDir.copy(_ikToAnkle).divideScalar(rawDist);
+  else _ikDir.set(0, -1, 0);
+
+  // Law of cosines for knee bend angle
+  const cosA = THREE.MathUtils.clamp(
+    (THIGH_LEN * THIGH_LEN + dist * dist - SHIN_LEN * SHIN_LEN) / (2 * THIGH_LEN * dist),
+    -1,
+    1
+  );
+  const along = THIGH_LEN * cosA;
+  const perp = Math.sqrt(Math.max(0, THIGH_LEN * THIGH_LEN - along * along));
+
+  // Knee points naturally forward along skater facing direction with subtle outward splay
+  _ikFwd.set(-Math.sin(facingYaw), 0, -Math.cos(facingYaw));
+  _ikRight.set(Math.cos(facingYaw), 0, -Math.sin(facingYaw));
+  _ikPole.copy(_ikFwd).addScaledVector(_ikRight, side * 0.18).normalize();
+  _ikPole.addScaledVector(_ikDir, -_ikPole.dot(_ikDir));
+  if (_ikPole.lengthSq() > 1e-6) _ikPole.normalize();
+  else _ikPole.copy(_ikFwd);
+
+  _ikKnee.copy(hipPos).addScaledVector(_ikDir, along).addScaledVector(_ikPole, perp);
+  _ikBackRef.copy(_ikFwd).negate();
+
+  // Orient Thigh (local -Y goes hip -> knee, local -Z faces forward)
+  _ikUp.subVectors(hipPos, _ikKnee);
+  if (_ikUp.lengthSq() > 1e-6) _ikUp.normalize();
+  else _ikUp.set(0, 1, 0);
+  _ikRight.crossVectors(_ikUp, _ikBackRef);
+  if (_ikRight.lengthSq() > 1e-6) _ikRight.normalize();
+  else _ikRight.set(1, 0, 0);
+  _ikBack.crossVectors(_ikRight, _ikUp).normalize();
+  _ikMat.makeBasis(_ikRight, _ikUp, _ikBack);
+
+  thigh.position.copy(hipPos);
+  thigh.quaternion.setFromRotationMatrix(_ikMat);
+
+  // Orient Shin (local -Y goes knee -> ankleTarget)
+  _ikUp.subVectors(_ikKnee, ankleTarget);
+  if (_ikUp.lengthSq() > 1e-6) _ikUp.normalize();
+  else _ikUp.set(0, 1, 0);
+  _ikRight.crossVectors(_ikUp, _ikBackRef);
+  if (_ikRight.lengthSq() > 1e-6) _ikRight.normalize();
+  else _ikRight.set(1, 0, 0);
+  _ikBack.crossVectors(_ikRight, _ikUp).normalize();
+  _ikMat.makeBasis(_ikRight, _ikUp, _ikBack);
+  _ikShinQ.setFromRotationMatrix(_ikMat);
+
+  shin.position.set(0, -THIGH_LEN, 0);
+  shin.quaternion.copy(thigh.quaternion).invert().multiply(_ikShinQ);
+
+  // Keep Sneaker Foot 100% level & aligned cleanly over the skateboard deck!
+  foot.position.set(0, -SHIN_LEN, 0);
+  _ikFootQ.setFromAxisAngle(_worldUp, footYaw);
+  foot.quaternion.copy(_ikShinQ).invert().multiply(_ikFootQ);
+}
+
+// Curved popsicle skateboard deck built strictly from DECK_BOT_Y / DECK_TOP_Y stack constants
+function buildCurvedDeckGeometries(): {
+  topGeo: THREE.BufferGeometry;
+  botGeo: THREE.BufferGeometry;
+  rimGeo: THREE.BufferGeometry;
+} {
+  const halfLen = 0.425;
+  const flatHalfLen = 0.235;
+  const maxHalfW = 0.122;
+  const lenSegs = 28;
+  const widSegs = 12;
+
+  const halfWidthAt = (u: number): number => {
+    const au = Math.abs(u);
+    if (au <= 0.62) return maxHalfW;
+    const t = Math.min(1, (au - 0.62) / 0.38);
+    return Math.max(0.01, maxHalfW * Math.sqrt(Math.max(0, 1 - t * t)));
+  };
+
+  const centerYAt = (z: number): number => {
+    const az = Math.abs(z);
+    if (az <= flatHalfLen) return DECK_BOT_Y;
+    const kt = Math.min(1, (az - flatHalfLen) / (halfLen - flatHalfLen));
+    return DECK_BOT_Y + Math.pow(kt, 1.8) * 0.052;
+  };
+
+  const concaveAt = (vNorm: number, z: number): number => {
+    const az = Math.abs(z);
+    const fade = az > flatHalfLen ? Math.max(0.45, 1.0 - (az - flatHalfLen) * 2.2) : 1.0;
+    return vNorm * vNorm * 0.009 * fade;
+  };
+
+  const vertCount = (lenSegs + 1) * (widSegs + 1);
+  const topPos = new Float32Array(vertCount * 3);
+  const topUv = new Float32Array(vertCount * 2);
+  const botPos = new Float32Array(vertCount * 3);
+  const botUv = new Float32Array(vertCount * 2);
+  const topIdx: number[] = [];
+  const botIdx: number[] = [];
+
+  for (let i = 0; i <= lenSegs; i++) {
+    const iu = i / lenSegs;
+    const uNorm = iu * 2 - 1;
+    const z = uNorm * halfLen;
+    const hw = halfWidthAt(uNorm);
+    const cy = centerYAt(z);
+
+    for (let j = 0; j <= widSegs; j++) {
+      const iv = j / widSegs;
+      const vNorm = iv * 2 - 1;
+      const x = vNorm * hw;
+      const cc = concaveAt(vNorm, z);
+      const yBot = cy + cc;
+      const yTop = yBot + DECK_THICKNESS;
+
+      const idx = i * (widSegs + 1) + j;
+      topPos[idx * 3] = x; topPos[idx * 3 + 1] = yTop; topPos[idx * 3 + 2] = z;
+      topUv[idx * 2] = 0.5 + x / (maxHalfW * 2);
+      topUv[idx * 2 + 1] = 1 - iu;
+
+      botPos[idx * 3] = x; botPos[idx * 3 + 1] = yBot; botPos[idx * 3 + 2] = z;
+      botUv[idx * 2] = 0.5 - x / (maxHalfW * 2);
+      botUv[idx * 2 + 1] = 1 - iu;
+    }
+
+    if (i < lenSegs) {
+      for (let j = 0; j < widSegs; j++) {
+        const a = i * (widSegs + 1) + j;
+        const b = a + 1;
+        const c = a + (widSegs + 1);
+        const d = c + 1;
+        topIdx.push(a, c, b, b, c, d);
+        botIdx.push(a, b, c, b, d, c);
+      }
+    }
+  }
+
+  // Watertight laminated 7-ply wood rim
+  const ringTop: THREE.Vector3[] = [];
+  const ringBot: THREE.Vector3[] = [];
+  const pushPt = (i: number, j: number) => {
+    const k = (i * (widSegs + 1) + j) * 3;
+    ringTop.push(new THREE.Vector3(topPos[k], topPos[k + 1], topPos[k + 2]));
+    ringBot.push(new THREE.Vector3(botPos[k], botPos[k + 1], botPos[k + 2]));
+  };
+  for (let i = 0; i <= lenSegs; i++) pushPt(i, widSegs);
+  for (let j = widSegs - 1; j >= 0; j--) pushPt(lenSegs, j);
+  for (let i = lenSegs - 1; i >= 0; i--) pushPt(i, 0);
+  for (let j = 1; j < widSegs; j++) pushPt(0, j);
+
+  const rn = ringTop.length;
+  const rimPos = new Float32Array((rn + 1) * 2 * 3);
+  const rimUv = new Float32Array((rn + 1) * 2 * 2);
+  const rimIdx: number[] = [];
+  for (let i = 0; i <= rn; i++) {
+    const k = i % rn;
+    const t = ringTop[k];
+    const b = ringBot[k];
+    const o = i * 6;
+    rimPos[o] = t.x; rimPos[o + 1] = t.y; rimPos[o + 2] = t.z;
+    rimPos[o + 3] = b.x; rimPos[o + 4] = b.y; rimPos[o + 5] = b.z;
+    const u = i / rn;
+    rimUv[i * 4] = u * 4; rimUv[i * 4 + 1] = 1;
+    rimUv[i * 4 + 2] = u * 4; rimUv[i * 4 + 3] = 0;
+    if (i < rn) {
+      const a0 = i * 2;
+      const a1 = a0 + 1;
+      const b0 = a0 + 2;
+      const b1 = a0 + 3;
+      rimIdx.push(a0, b0, a1, a1, b0, b1);
+    }
+  }
+
+  const topGeo = new THREE.BufferGeometry();
+  topGeo.setAttribute('position', new THREE.BufferAttribute(topPos, 3));
+  topGeo.setAttribute('uv', new THREE.BufferAttribute(topUv, 2));
+  topGeo.setIndex(topIdx);
+  topGeo.computeVertexNormals();
+
+  const botGeo = new THREE.BufferGeometry();
+  botGeo.setAttribute('position', new THREE.BufferAttribute(botPos, 3));
+  botGeo.setAttribute('uv', new THREE.BufferAttribute(botUv, 2));
+  botGeo.setIndex(botIdx);
+  botGeo.computeVertexNormals();
+
+  const rimGeo = new THREE.BufferGeometry();
+  rimGeo.setAttribute('position', new THREE.BufferAttribute(rimPos, 3));
+  rimGeo.setAttribute('uv', new THREE.BufferAttribute(rimUv, 2));
+  rimGeo.setIndex(rimIdx);
+  rimGeo.computeVertexNormals();
+
+  return { topGeo, botGeo, rimGeo };
+}
+
+function makeSkateboard(opts: {
+  isRival: boolean;
+  sunDir: [number, number, number];
+  sunColor: string;
+  maxAnisotropy: number;
+  animMaterials: THREE.ShaderMaterial[];
+  texturesToDispose: THREE.Texture[];
+  geosToDispose: THREE.BufferGeometry[];
+  matsToDispose: THREE.Material[];
+}): { group: THREE.Group; wheels: THREE.Mesh[] } {
+  const { isRival, sunDir, sunColor, maxAnisotropy, animMaterials, texturesToDispose, geosToDispose, matsToDispose } = opts;
+  const group = new THREE.Group();
+  setOrderYXZ(group);
+
+  const gripTex = createDeckGripTexture(maxAnisotropy, isRival);
+  const botTex = createDeckBottomTexture(maxAnisotropy, isRival);
+  texturesToDispose.push(gripTex, botTex);
+
+  const { topGeo, botGeo, rimGeo } = buildCurvedDeckGeometries();
+  geosToDispose.push(topGeo, botGeo, rimGeo);
+
+  // NO inverted-hull outlines on thin open deck sheets => zero Z-fighting!
+  const gripMat = createAnimeCharMaterial({
+    baseColor: 0xffffff,
+    shadowColor: '#8d96aa',
+    terminatorColor: '#6f788c',
+    rimColor: '#dceaff',
+    rimStrength: 0.24,
+    rimPower: 3.4,
+    sunDir,
+    sunColor,
+    map: gripTex,
+    gloss: 0.04,
+  });
+  const botMat = createAnimeCharMaterial({
+    baseColor: 0xffffff,
+    shadowColor: isRival ? '#7c9ec2' : '#d16b4a',
+    terminatorColor: isRival ? '#6e94ba' : '#f28546',
+    rimColor: isRival ? '#b8efff' : '#fff0c8',
+    rimStrength: 0.50,
+    rimPower: 2.8,
+    sunDir,
+    sunColor,
+    map: botTex,
+    gloss: 0.85,
+  });
+  const rimMat = createAnimeCharMaterial({
+    baseColor: isRival ? '#d9a166' : '#f0863a',
+    shadowColor: isRival ? '#8a5d32' : '#a84718',
+    rimColor: '#ffe3b8',
+    rimStrength: 0.32,
+    sunDir,
+    sunColor,
+    gloss: 0.30,
+  });
+  animMaterials.push(gripMat, botMat, rimMat);
+  matsToDispose.push(gripMat, botMat, rimMat);
+
+  const topMesh = new THREE.Mesh(topGeo, gripMat);
+  topMesh.castShadow = true;
+  topMesh.receiveShadow = true;
+  group.add(topMesh);
+
+  const botMesh = new THREE.Mesh(botGeo, botMat);
+  botMesh.castShadow = true;
+  group.add(botMesh);
+
+  const rimMesh = new THREE.Mesh(rimGeo, rimMat);
+  rimMesh.castShadow = true;
+  group.add(rimMesh);
+
+  // Cast-aluminum trucks connecting exact wheel axle (y=WHEEL_RADIUS=0.032) up to DECK_BOT_Y (0.119)
+  const truckMat = new THREE.MeshStandardMaterial({ color: 0xd0d9e4, roughness: 0.22, metalness: 0.88 });
+  const bushingMat = new THREE.MeshStandardMaterial({ color: isRival ? 0x26b4dc : 0xff6b22, roughness: 0.45, metalness: 0.08 });
+  const darkMetalMat = new THREE.MeshStandardMaterial({ color: 0x3b424d, roughness: 0.38, metalness: 0.82 });
+  matsToDispose.push(truckMat, bushingMat, darkMetalMat);
+
+  const baseGeo = new THREE.BoxGeometry(0.068, 0.010, 0.092);
+  const boltGeo = new THREE.CylinderGeometry(0.004, 0.004, 0.007, 6);
+  const pivotGeo = new THREE.CylinderGeometry(0.012, 0.016, 0.078, 12);
+  const hangerGeo = new THREE.CylinderGeometry(0.014, 0.016, 0.215, 12).rotateZ(Math.PI / 2);
+  const axleGeo = new THREE.CylinderGeometry(0.006, 0.006, 0.285, 8).rotateZ(Math.PI / 2);
+  const kingpinGeo = new THREE.CylinderGeometry(0.0075, 0.0075, 0.078, 8);
+  const bushingGeo = new THREE.CylinderGeometry(0.013, 0.013, 0.015, 12);
+  geosToDispose.push(baseGeo, boltGeo, pivotGeo, hangerGeo, axleGeo, kingpinGeo, bushingGeo);
+
+  const wheelZList = [-TRUCK_OFFSET_Z, TRUCK_OFFSET_Z];
+  wheelZList.forEach((tz, idx) => {
+    const sign = idx === 0 ? -1 : 1;
+    const baseplate = new THREE.Mesh(baseGeo, truckMat);
+    baseplate.position.set(0, DECK_BOT_Y - 0.005, tz);
+    baseplate.castShadow = true;
+    group.add(baseplate);
+
+    for (const bx of [-0.024, 0.024]) {
+      for (const bz of [-0.032, 0.032]) {
+        const b = new THREE.Mesh(boltGeo, darkMetalMat);
+        b.position.set(bx, DECK_BOT_Y - 0.011, tz + bz);
+        group.add(b);
+      }
+    }
+
+    const pivotArm = new THREE.Mesh(pivotGeo, truckMat);
+    pivotArm.position.set(0, (DECK_BOT_Y + WHEEL_RADIUS) * 0.5, tz - sign * 0.016);
+    pivotArm.rotation.x = sign * 0.42;
+    group.add(pivotArm);
+
+    const hanger = new THREE.Mesh(hangerGeo, truckMat);
+    hanger.position.set(0, WHEEL_RADIUS, tz);
+    hanger.castShadow = true;
+    group.add(hanger);
+
+    const axle = new THREE.Mesh(axleGeo, darkMetalMat);
+    axle.position.set(0, WHEEL_RADIUS, tz);
+    group.add(axle);
+
+    const kingpin = new THREE.Mesh(kingpinGeo, darkMetalMat);
+    kingpin.position.set(0, (DECK_BOT_Y + WHEEL_RADIUS) * 0.5, tz + sign * 0.014);
+    kingpin.rotation.x = -sign * 0.22;
+    group.add(kingpin);
+
+    const bushingTop = new THREE.Mesh(bushingGeo, bushingMat);
+    bushingTop.position.set(0, WHEEL_RADIUS + 0.048, tz + sign * 0.011);
+    group.add(bushingTop);
+
+    const bushingBot = new THREE.Mesh(bushingGeo, bushingMat);
+    bushingBot.position.set(0, WHEEL_RADIUS + 0.024, tz + sign * 0.016);
+    group.add(bushingBot);
+  });
+
+  // 4 Wide sculpted urethane wheels (radius = EXACT WHEEL_RADIUS = 0.032 => bottoms kiss y = 0.000!)
+  const wheelProfile = [
+    new THREE.Vector2(0.010, -0.021),
+    new THREE.Vector2(0.026, -0.021),
+    new THREE.Vector2(0.031, -0.017),
+    new THREE.Vector2(WHEEL_RADIUS, -0.010),
+    new THREE.Vector2(WHEEL_RADIUS, 0.010),
+    new THREE.Vector2(0.031, 0.017),
+    new THREE.Vector2(0.026, 0.021),
+    new THREE.Vector2(0.010, 0.021),
+  ];
+  const wheelGeo = new THREE.LatheGeometry(wheelProfile, 24);
+  wheelGeo.rotateZ(Math.PI / 2);
+  wheelGeo.computeVertexNormals();
+
+  const bearingGeo = new THREE.CylinderGeometry(0.0115, 0.0115, 0.044, 14).rotateZ(Math.PI / 2);
+  const nutGeo = new THREE.CylinderGeometry(0.005, 0.005, 0.050, 6).rotateZ(Math.PI / 2);
+  geosToDispose.push(wheelGeo, bearingGeo, nutGeo);
+
+  const wheelMat = createAnimeCharMaterial({
+    baseColor: isRival ? '#2ec2e6' : '#e83e2a',
+    shadowColor: isRival ? '#16607d' : '#851e16',
+    rimColor: isRival ? '#c4f6ff' : '#ffd8bf',
+    rimStrength: 0.42,
+    sunDir,
+    sunColor,
+    gloss: 0.52,
+  });
+  animMaterials.push(wheelMat);
+  matsToDispose.push(wheelMat);
+
+  const wheels: THREE.Mesh[] = [];
+  for (const tz of wheelZList) {
+    for (const tx of [-0.125, 0.125]) {
+      const wheel = new THREE.Mesh(wheelGeo, wheelMat);
+      wheel.position.set(tx, WHEEL_RADIUS, tz);
+      wheel.castShadow = true;
+      wheel.add(new THREE.Mesh(bearingGeo, darkMetalMat));
+      wheel.add(new THREE.Mesh(nutGeo, truckMat));
+      group.add(wheel);
+      wheels.push(wheel);
+    }
+  }
+
+  return { group, wheels };
+}
+
+// Sculpted rounded low-top skate sneaker whose sole bottom sits at EXACT y = -ANKLE_HEIGHT (-0.062)
+function buildSkateSneaker(
+  shoeMat: THREE.ShaderMaterial,
+  soleMat: THREE.ShaderMaterial,
+  laceMat: THREE.ShaderMaterial,
+  geosToDispose: THREE.BufferGeometry[]
+): THREE.Group {
+  const g = new THREE.Group();
+  setOrderYXZ(g);
+
+  // Sole top at -0.038, depth 0.020 + bevel 0.004 => exact bottom y = -0.062!
+  const soleShape = new THREE.Shape();
+  soleShape.moveTo(-0.043, 0.056);
+  soleShape.quadraticCurveTo(-0.047, -0.02, -0.045, -0.088);
+  soleShape.quadraticCurveTo(-0.042, -0.144, 0, -0.146);
+  soleShape.quadraticCurveTo(0.042, -0.144, 0.045, -0.088);
+  soleShape.quadraticCurveTo(0.047, -0.02, 0.043, 0.056);
+  soleShape.quadraticCurveTo(0.035, 0.075, 0, 0.075);
+  soleShape.quadraticCurveTo(-0.035, 0.075, -0.043, 0.056);
+  soleShape.closePath();
+
+  const soleGeo = new THREE.ExtrudeGeometry(soleShape, {
+    depth: 0.018,
+    bevelEnabled: true,
+    bevelThickness: 0.003,
+    bevelSize: 0.002,
+    bevelSegments: 2,
+  });
+  soleGeo.rotateX(Math.PI / 2);
+  soleGeo.computeVertexNormals();
+  geosToDispose.push(soleGeo);
+
+  const sole = new THREE.Mesh(soleGeo, soleMat);
+  sole.position.set(0, -0.041, 0); // bottom = -0.041 - 0.018 - 0.003 = -0.062 = -ANKLE_HEIGHT!
+  sole.castShadow = true;
+  g.add(sole);
+
+  const upperShape = new THREE.Shape();
+  upperShape.moveTo(-0.038, 0.048);
+  upperShape.quadraticCurveTo(-0.041, -0.02, -0.039, -0.080);
+  upperShape.quadraticCurveTo(-0.037, -0.128, 0, -0.132);
+  upperShape.quadraticCurveTo(0.037, -0.128, 0.039, -0.080);
+  upperShape.quadraticCurveTo(0.041, -0.02, 0.038, 0.048);
+  upperShape.quadraticCurveTo(0.030, 0.066, 0, 0.066);
+  upperShape.quadraticCurveTo(-0.030, 0.066, -0.038, 0.048);
+  upperShape.closePath();
+
+  const upperGeo = new THREE.ExtrudeGeometry(upperShape, {
+    depth: 0.046,
+    bevelEnabled: true,
+    bevelThickness: 0.010,
+    bevelSize: 0.002,
+    bevelSegments: 3,
+  });
+  upperGeo.rotateX(Math.PI / 2);
+  const uPos = upperGeo.getAttribute('position') as THREE.BufferAttribute;
+  for (let i = 0; i < uPos.count; i++) {
+    const z = uPos.getZ(i);
+    const y = uPos.getY(i);
+    if (z < -0.015 && y > -0.03) {
+      uPos.setY(i, y - Math.min(1, (-0.015 - z) / 0.115) * 0.024);
+    }
+  }
+  upperGeo.computeVertexNormals();
+  geosToDispose.push(upperGeo);
+
+  const upper = new THREE.Mesh(upperGeo, shoeMat);
+  upper.position.set(0, 0.011, 0);
+  upper.castShadow = true;
+  g.add(upper);
+
+  // Rounded heel counter & white rubber toe bumper
+  const toeGeo = new THREE.SphereGeometry(0.040, 14, 10);
+  toeGeo.scale(0.95, 0.42, 0.88);
+  geosToDispose.push(toeGeo);
+  const toe = new THREE.Mesh(toeGeo, soleMat);
+  toe.position.set(0, -0.028, -0.106);
+  g.add(toe);
+
+  // Subtle flat white laces
+  const laceGeo = new THREE.BoxGeometry(0.046, 0.0045, 0.0085);
+  geosToDispose.push(laceGeo);
+  for (let i = 0; i < 3; i++) {
+    const l = new THREE.Mesh(laceGeo, laceMat);
+    l.position.set(0, 0.005 - i * 0.007, -0.014 - i * 0.022);
+    l.rotation.x = 0.28;
+    g.add(l);
+  }
+
+  return g;
+}
+
+// Sculpted anime hand with contoured palm, thumb, and 4 slender fingers (zero sphere mittens!)
+function buildSculptedHand(
+  side: -1 | 1,
+  skinMat: THREE.ShaderMaterial,
+  geosToDispose: THREE.BufferGeometry[]
+): THREE.Group {
+  const hand = new THREE.Group();
+  setOrderYXZ(hand);
+
+  const palmGeo = makeLatheSegment(
+    [
+      [0.009, -0.070],
+      [0.026, -0.065],
+      [0.030, -0.042],
+      [0.027, -0.016],
+      [0.018, 0.0],
+    ],
+    18,
+    0.86,
+    0.50
+  );
+  geosToDispose.push(palmGeo);
+  const palm = new THREE.Mesh(palmGeo, skinMat);
+  palm.castShadow = true;
+  hand.add(palm);
+
+  const thumbGeo = makeTaperedHairTube(
+    [
+      new THREE.Vector3(-side * 0.020, -0.022, -0.005),
+      new THREE.Vector3(-side * 0.034, -0.042, -0.016),
+      new THREE.Vector3(-side * 0.042, -0.058, -0.024),
+    ],
+    0.009, 0.0075, 0.004, 1, 1, 6, 8
+  );
+  geosToDispose.push(thumbGeo);
+  hand.add(new THREE.Mesh(thumbGeo, skinMat));
+
+  const fSpecs = [
+    { x: 0.017, len: 0.042 },
+    { x: 0.006, len: 0.052 },
+    { x: -0.006, len: 0.054 },
+    { x: -0.017, len: 0.045 },
+  ];
+  for (let i = 0; i < 4; i++) {
+    const sp = fSpecs[i];
+    const fx = sp.x * -side;
+    const fGeo = makeTaperedHairTube(
+      [
+        new THREE.Vector3(fx, -0.060, -0.002),
+        new THREE.Vector3(fx * 1.05, -0.060 - sp.len * 0.55, -0.008),
+        new THREE.Vector3(fx * 1.08, -0.060 - sp.len, -0.016),
+      ],
+      0.0068, 0.0056, 0.0026, 1, 1, 5, 8
+    );
+    geosToDispose.push(fGeo);
+    hand.add(new THREE.Mesh(fGeo, skinMat));
+  }
+
+  return hand;
+}
+
+export function createSkaterRig(options: {
+  isRival?: boolean;
+  shadowTex?: THREE.CanvasTexture;
+  palette?: TrackPalette;
+  maxAnisotropy?: number;
+}): SkaterRig {
+  const isRival = Boolean(options.isRival);
+  const maxAnisotropy = options.maxAnisotropy ?? 8;
+  const sunDir: [number, number, number] = options.palette?.sunDir ?? [0.42, 0.56, -0.71];
+  const sunColor = options.palette?.sunColor ?? '#fff9e8';
+
+  const animMaterials: THREE.ShaderMaterial[] = [];
+  const texturesToDispose: THREE.Texture[] = [];
+  const geosToDispose: THREE.BufferGeometry[] = [];
+  const matsToDispose: THREE.Material[] = [];
+
+  // Shared root container locked to exact road spline surface!
+  const root = new THREE.Group();
+  setOrderYXZ(root);
+
+  // Shared lean pivot tilting BOTH skateboard AND character cleanly around asphalt contact y=0
+  const leanPivot = new THREE.Group();
+  setOrderYXZ(leanPivot);
+  root.add(leanPivot);
+
+  // Skateboard group at EXACT y = 0.000 (wheel bottoms kiss road!)
+  const boardPivot = new THREE.Group();
+  setOrderYXZ(boardPivot);
+  leanPivot.add(boardPivot);
+
+  const { group: boardMesh, wheels } = makeSkateboard({
+    isRival,
+    sunDir,
+    sunColor,
+    maxAnisotropy,
+    animMaterials,
+    texturesToDispose,
+    geosToDispose,
+    matsToDispose,
+  });
+  boardPivot.add(boardMesh);
+
+  // Character group locked directly inside leanPivot at EXACT y = DECK_TOP_Y (0.135m)!
+  const characterGroup = new THREE.Group();
+  setOrderYXZ(characterGroup);
+  characterGroup.position.set(0, DECK_TOP_Y, 0);
+  leanPivot.add(characterGroup);
+
+  // High-res painterly anime procedural canvas textures
+  const topTex = isRival ? createWindbreakerTexture(maxAnisotropy) : createHoodieTexture(maxAnisotropy);
+  const shortsTex = createShortsTexture(maxAnisotropy, isRival);
+  const sneakerTex = createSneakerTexture(maxAnisotropy, isRival);
+  const headTex = createHeadWrapTexture(maxAnisotropy, isRival);
+  const hairTex = createHairTexture(maxAnisotropy, isRival);
+  texturesToDispose.push(topTex, shortsTex, sneakerTex, headTex, hairTex);
+
+  // NaN-safe 2-step soft anime toon materials with crisp sky-blue rim highlight
+  const skinMat = createAnimeCharMaterial({
+    baseColor: isRival ? '#f7d5be' : '#ffe2cd',
+    shadowColor: '#dbb8c6',
+    terminatorColor: '#f5a998',
+    rimColor: '#c9eaff',
+    rimStrength: 0.44,
+    rimPower: 3.1,
+    sunDir,
+    sunColor,
+    gloss: 0.06,
+  });
+
+  const headMat = createAnimeCharMaterial({
+    baseColor: 0xffffff,
+    shadowColor: '#e1c2d0',
+    terminatorColor: '#f7b9aa',
+    rimColor: '#d0edff',
+    rimStrength: 0.34,
+    rimPower: 3.2,
+    sunDir,
+    sunColor,
+    map: headTex,
+    gloss: 0.04,
+  });
+
+  const hairMat = createAnimeCharMaterial({
+    baseColor: 0xffffff,
+    shadowColor: isRival ? '#697ca1' : '#856055',
+    terminatorColor: isRival ? '#7c96bf' : '#ad7256',
+    rimColor: isRival ? '#a8e4ff' : '#ffe0b8',
+    rimStrength: 0.56,
+    rimPower: 2.8,
+    sunDir,
+    sunColor,
+    map: hairTex,
+    hairShine: true,
+    hairShineColor: isRival ? '#8cd4fa' : '#ffd8aa',
+    gloss: 0.28,
+  });
+
+  const hoodieMat = createAnimeCharMaterial({
+    baseColor: 0xffffff,
+    shadowColor: isRival ? '#6e86ad' : '#7a8cbd',
+    terminatorColor: isRival ? '#85a6cc' : '#94a6dc',
+    rimColor: '#cbe8ff',
+    rimStrength: 0.62,
+    rimPower: 2.85,
+    sunDir,
+    sunColor,
+    map: topTex,
+    gloss: isRival ? 0.26 : 0.04,
+  });
+
+  const hoodieTrimMat = createAnimeCharMaterial({
+    baseColor: isRival ? '#e4eff7' : '#1b2540',
+    shadowColor: isRival ? '#9ab6cf' : '#10172b',
+    rimColor: '#cbe8ff',
+    rimStrength: 0.42,
+    sunDir,
+    sunColor,
+    gloss: 0.04,
+  });
+
+  const shortsMat = createAnimeCharMaterial({
+    baseColor: 0xffffff,
+    shadowColor: '#8d98b5',
+    rimColor: '#c4e2ff',
+    rimStrength: 0.36,
+    rimPower: 3.1,
+    sunDir,
+    sunColor,
+    map: shortsTex,
+    gloss: 0.03,
+  });
+
+  const sockMat = createAnimeCharMaterial({
+    baseColor: '#f5f7fc',
+    shadowColor: '#b8c4db',
+    rimColor: '#e6f4ff',
+    rimStrength: 0.30,
+    sunDir,
+    sunColor,
+  });
+
+  const shoeMat = createAnimeCharMaterial({
+    baseColor: 0xffffff,
+    shadowColor: '#98a4bc',
+    rimColor: '#d8eeff',
+    rimStrength: 0.38,
+    sunDir,
+    sunColor,
+    map: sneakerTex,
+    gloss: 0.22,
+  });
+
+  const soleMat = createAnimeCharMaterial({
+    baseColor: '#f6f7fa',
+    shadowColor: '#c2ccdd',
+    rimColor: '#ffffff',
+    rimStrength: 0.24,
+    sunDir,
+    sunColor,
+    gloss: 0.12,
+  });
+
+  const cordMat = createAnimeCharMaterial({
+    baseColor: '#eff2f8',
+    shadowColor: '#aebbd2',
+    rimColor: '#ffffff',
+    rimStrength: 0.26,
+    sunDir,
+    sunColor,
+  });
+
+  // Subtle flicker-free polygonOffset outlines strictly on closed convex torso/pelvis/skull hulls
+  const outlineCloth = createOutlineMaterial(isRival ? '#0f1828' : '#0f162c', 0.0046);
+  const outlineSkin = createOutlineMaterial('#4f2e26', 0.0034);
+
+  animMaterials.push(skinMat, headMat, hairMat, hoodieMat, hoodieTrimMat, shortsMat, sockMat, shoeMat, soleMat, cordMat);
+  matsToDispose.push(
+    skinMat, headMat, hairMat, hoodieMat, hoodieTrimMat, shortsMat, sockMat, shoeMat, soleMat, cordMat,
+    outlineCloth, outlineSkin
+  );
+
+  // Hips root inside characterGroup (IK drives exact height so feet NEVER detach from grip tape!)
+  const hips = new THREE.Group();
+  setOrderYXZ(hips);
+  hips.position.set(0, 0.72, 0);
+  characterGroup.add(hips);
+
+  // Relaxed-fit black athletic shorts pelvis with rounded hem (cleanly wider than upper thighs!)
+  const pelvisGeo = makeLatheSegment(
+    [
+      [0.106, -0.145],
+      [0.156, -0.120],
+      [0.162, -0.045],
+      [0.142, 0.035],
+      [0.114, 0.105],
+    ],
+    26,
+    isRival ? 1.05 : 1.09,
+    0.80
+  );
+  geosToDispose.push(pelvisGeo);
+  const pelvis = new THREE.Mesh(pelvisGeo, shortsMat);
+  pelvis.castShadow = true;
+  addClosedOutline(pelvis, outlineCloth);
+  hips.add(pelvis);
+
+  // Shorts thigh cuffs (attached to thighs with generous clearance > thigh radius to prevent Z-fighting!)
+  const shortsLegGeo = makeLatheSegment(
+    [
+      [0.072, -0.150],
+      [0.088, -0.140],
+      [0.085, -0.055],
+      [0.078, 0.025],
+    ],
+    24,
+    1.0,
+    0.98
+  );
+  geosToDispose.push(shortsLegGeo);
+
+  // Anatomically tapered sculpted anime legs (direct children of characterGroup driven by exact 2-bone IK!)
+  const buildIKLeg = (): { thigh: THREE.Group; shin: THREE.Group; foot: THREE.Group } => {
+    const thigh = new THREE.Group();
+    thigh.rotation.order = 'YXZ';
+    characterGroup.add(thigh);
+
+    // Shorts leg cuff (radius cleanly wider than skin thigh!)
+    const cuff = new THREE.Mesh(shortsLegGeo, shortsMat);
+    cuff.castShadow = true;
+    thigh.add(cuff);
+
+    // Smooth thigh curve tapering down toward gentle knee contour
+    const thighGeo = makeLatheSegment(
+      isRival
+        ? [
+            [0.044, -THIGH_LEN - 0.01],
+            [0.048, -0.31],
+            [0.057, -0.22],
+            [0.064, -0.11],
+            [0.066, -0.03],
+          ]
+        : [
+            [0.041, -THIGH_LEN - 0.01],
+            [0.046, -0.31],
+            [0.058, -0.22],
+            [0.067, -0.12],
+            [0.068, -0.03],
+          ],
+      26,
+      0.96,
+      1.04
+    );
+    geosToDispose.push(thighGeo);
+    const thighMesh = new THREE.Mesh(thighGeo, skinMat);
+    thighMesh.castShadow = true;
+    thigh.add(thighMesh);
+
+    const shin = new THREE.Group();
+    shin.rotation.order = 'YXZ';
+    shin.position.set(0, -THIGH_LEN, 0);
+    thigh.add(shin);
+
+    // Smooth knee cap contour blending seamlessly
+    const kneeGeo = new THREE.SphereGeometry(isRival ? 0.044 : 0.042, 18, 14);
+    kneeGeo.scale(0.96, 1.06, 1.02);
+    geosToDispose.push(kneeGeo);
+    shin.add(new THREE.Mesh(kneeGeo, skinMat));
+
+    // Contoured anime calf muscle -> slender ankle (slightly straighter athletic calf for Ren)
+    const calfGeo = makeLatheSegment(
+      isRival
+        ? [
+            [0.030, -SHIN_LEN + 0.01],
+            [0.032, -0.28],
+            [0.041, -0.20],
+            [0.048, -0.12],
+            [0.047, -0.06],
+            [0.043, 0.0],
+          ]
+        : [
+            [0.027, -SHIN_LEN + 0.01],
+            [0.029, -0.28],
+            [0.037, -0.21],
+            [0.046, -0.13],
+            [0.047, -0.07],
+            [0.041, 0.0],
+          ],
+      26,
+      0.96,
+      1.05
+    );
+    geosToDispose.push(calfGeo);
+    const calf = new THREE.Mesh(calfGeo, skinMat);
+    calf.castShadow = true;
+    shin.add(calf);
+
+    // Clean white crew sock stepping cleanly over ankle into sneaker (radius +0.005m > ankle!)
+    const sockGeo = makeLatheSegment(
+      [
+        [0.036, -SHIN_LEN + 0.005],
+        [0.036, -0.295],
+        [0.039, -0.235],
+        [0.042, -0.195],
+      ],
+      24
+    );
+    geosToDispose.push(sockGeo);
+    const sock = new THREE.Mesh(sockGeo, sockMat);
+    sock.castShadow = true;
+    shin.add(sock);
+
+    // Rounded skate sneaker whose sole bottom sits at EXACT y = -ANKLE_HEIGHT (-0.062)
+    const foot = buildSkateSneaker(shoeMat, soleMat, cordMat, geosToDispose);
+    foot.position.set(0, -SHIN_LEN, 0);
+    shin.add(foot);
+
+    return { thigh, shin, foot };
+  };
+
+  const leftLeg = buildIKLeg();
+  const rightLeg = buildIKLeg();
+
+  // Upper Body Torso: oversized navy pullover hoodie (Girl) / structured windbreaker (Ren)
+  const torso = new THREE.Group();
+  setOrderYXZ(torso);
+  torso.position.set(0, 0.04, 0);
+  hips.add(torso);
+
+  // High-segment (28 radial!) organic draped torso silhouette
+  const torsoGeo = makeLatheSegment(
+    isRival
+      ? [
+          [0.126, -0.015],
+          [0.152, 0.01],
+          [0.148, 0.11],
+          [0.156, 0.24],
+          [0.176, 0.365], // athletic broader boy shoulders!
+          [0.146, 0.43],
+          [0.070, 0.46],
+        ]
+      : [
+          [0.140, -0.02],
+          [0.174, 0.01],   // gathered elastic waist hem
+          [0.180, 0.095],  // cozy oversized navy hoodie billow
+          [0.162, 0.21],
+          [0.168, 0.32],
+          [0.156, 0.41],   // soft sloped shoulders
+          [0.076, 0.445],
+        ],
+    28,
+    isRival ? 1.14 : 1.05,
+    0.78
+  );
+  geosToDispose.push(torsoGeo);
+  const torsoBody = new THREE.Mesh(torsoGeo, hoodieMat);
+  torsoBody.castShadow = true;
+  addClosedOutline(torsoBody, outlineCloth);
+  torso.add(torsoBody);
+
+  // Soft shoulder slope cap blending torso into arms seamlessly
+  const shoulderGeo = new THREE.SphereGeometry(isRival ? 0.118 : 0.114, 24, 16);
+  shoulderGeo.scale(isRival ? 1.72 : 1.60, 0.58, 0.94);
+  geosToDispose.push(shoulderGeo);
+  const shoulders = new THREE.Mesh(shoulderGeo, hoodieMat);
+  shoulders.position.set(0, isRival ? 0.398 : 0.392, 0);
+  shoulders.castShadow = true;
+  torso.add(shoulders);
+
+  if (!isRival) {
+    // Visible folded hood resting cleanly around the neck & upper back
+    const hoodCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-0.088, 0.432, -0.052),
+      new THREE.Vector3(-0.116, 0.426, 0.048),
+      new THREE.Vector3(0.0, 0.396, 0.165),
+      new THREE.Vector3(0.116, 0.426, 0.048),
+      new THREE.Vector3(0.088, 0.432, -0.052),
+    ]);
+    const hoodGeo = new THREE.TubeGeometry(hoodCurve, 28, 0.054, 16, false);
+    hoodGeo.scale(1.06, 0.86, 1.0);
+    hoodGeo.computeVertexNormals();
+    geosToDispose.push(hoodGeo);
+    const hoodCowl = new THREE.Mesh(hoodGeo, hoodieMat);
+    hoodCowl.castShadow = true;
+    addClosedOutline(hoodCowl, outlineCloth);
+    torso.add(hoodCowl);
+
+    // Subtle kangaroo pocket crease at front
+    const pocketGeo = new THREE.SphereGeometry(0.106, 18, 12);
+    pocketGeo.scale(1.26, 0.58, 0.25);
+    geosToDispose.push(pocketGeo);
+    const pocket = new THREE.Mesh(pocketGeo, hoodieTrimMat);
+    pocket.position.set(0, 0.115, -0.132);
+    torso.add(pocket);
+
+    // White drawstrings dangling neatly down the chest
+    const cordGeo = new THREE.CylinderGeometry(0.0042, 0.0042, 0.13, 8);
+    geosToDispose.push(cordGeo);
+    for (const s of [-1, 1]) {
+      const c = new THREE.Mesh(cordGeo, cordMat);
+      c.position.set(s * 0.044, 0.355, -0.112);
+      c.rotation.set(-0.20, 0, s * 0.10);
+      torso.add(c);
+    }
+  } else {
+    // Ren's crisp stand-up windbreaker collar & metallic zipper strip
+    const collarGeo = makeLatheSegment(
+      [
+        [0.084, 0.435],
+        [0.072, 0.485],
+        [0.064, 0.492],
+      ],
+      24
+    );
+    geosToDispose.push(collarGeo);
+    const collar = new THREE.Mesh(collarGeo, hoodieTrimMat);
+    collar.castShadow = true;
+    torso.add(collar);
+
+    const zipGeo = new THREE.BoxGeometry(0.012, 0.44, 0.010);
+    geosToDispose.push(zipGeo);
+    const zip = new THREE.Mesh(zipGeo, cordMat);
+    zip.position.set(0, 0.22, -0.128);
+    torso.add(zip);
+  }
+
+  // Baggy oversized hoodie sleeves (Girl) / tailored athletic sleeves (Ren) + sculpted hands
+  const buildArm = (side: -1 | 1): { upper: THREE.Group; forearm: THREE.Group } => {
+    const upper = new THREE.Group();
+    setOrderYXZ(upper);
+    upper.position.set(side * (isRival ? 0.205 : 0.198), 0.388, 0);
+    torso.add(upper);
+
+    const sleeveUGeo = makeLatheSegment(
+      isRival
+        ? [
+            [0.054, -0.255],
+            [0.058, -0.15],
+            [0.064, -0.05],
+            [0.060, 0.035],
+          ]
+        : [
+            [0.064, -0.255],
+            [0.072, -0.165], // natural draped baggy hoodie sleeve (zero torso clipping!)
+            [0.070, -0.05],
+            [0.066, 0.035],
+          ],
+      24
+    );
+    geosToDispose.push(sleeveUGeo);
+    const sleeveU = new THREE.Mesh(sleeveUGeo, hoodieMat);
+    sleeveU.castShadow = true;
+    upper.add(sleeveU);
+
+    const forearm = new THREE.Group();
+    setOrderYXZ(forearm);
+    forearm.position.set(0, -0.24, 0);
+    upper.add(forearm);
+
+    const sleeveFGeo = makeLatheSegment(
+      isRival
+        ? [
+            [0.042, -0.225],
+            [0.047, -0.16],
+            [0.053, -0.075],
+            [0.054, 0.018],
+          ]
+        : [
+            [0.046, -0.225], // distinct taper into ribbed cuff!
+            [0.064, -0.165],
+            [0.072, -0.08],
+            [0.064, 0.018],
+          ],
+      24
+    );
+    geosToDispose.push(sleeveFGeo);
+    const sleeveF = new THREE.Mesh(sleeveFGeo, hoodieMat);
+    sleeveF.castShadow = true;
+    forearm.add(sleeveF);
+
+    // Distinct ribbed knit sleeve cuff (cleanly wider than wrist!)
+    const cuffGeo = makeLatheSegment(
+      [
+        [0.034, -0.260],
+        [0.041, -0.252],
+        [0.045, -0.218],
+      ],
+      22
+    );
+    geosToDispose.push(cuffGeo);
+    forearm.add(new THREE.Mesh(cuffGeo, hoodieTrimMat));
+
+    const hand = buildSculptedHand(side, skinMat, geosToDispose);
+    hand.position.set(0, -0.254, 0);
+    // Palms face naturally inward toward body with thumbs forward (-Z)
+    hand.rotation.y = -side * 1.1;
+    forearm.add(hand);
+
+    return { upper, forearm };
+  };
+
+  const leftArm = buildArm(-1);
+  const rightArm = buildArm(1);
+
+  // Delicate Neck & Single Watertight Sculpted Anime Head (ZERO overlapping face shell!)
+  const head = new THREE.Group();
+  setOrderYXZ(head);
+  head.position.set(0, isRival ? 0.455 : 0.445, 0);
+  torso.add(head);
+
+  const neckGeo = makeLatheSegment(
+    [
+      [0.044, -0.012],
+      [0.035, 0.045],
+      [0.037, 0.095],
+    ],
+    20
+  );
+  geosToDispose.push(neckGeo);
+  const neck = new THREE.Mesh(neckGeo, skinMat);
+  neck.castShadow = true;
+  head.add(neck);
+
+  // Single watertight sculpted anime head with phiStart = PI*0.5 so u=0.5 centers EXACTLY on -Z face!
+  const skullGeo = new THREE.SphereGeometry(0.112, 32, 24, Math.PI * 0.5, Math.PI * 2);
+  const sPos = skullGeo.getAttribute('position') as THREE.BufferAttribute;
+  for (let i = 0; i < sPos.count; i++) {
+    let x = sPos.getX(i);
+    let y = sPos.getY(i);
+    let z = sPos.getZ(i);
+    if (y < 0.0) {
+      const jt = Math.min(1, -y / 0.112);
+      const jawTaper = 1.0 - jt * (isRival ? 0.24 : 0.34);
+      x *= jawTaper;
+      z *= 1.0 - jt * 0.14;
+      y *= 1.12;
+      if (z < 0) z -= jt * 0.012;
+    } else {
+      x *= 0.96;
+      y *= 1.02;
+    }
+    sPos.setXYZ(i, x, y, z);
+  }
+  skullGeo.computeVertexNormals();
+  geosToDispose.push(skullGeo);
+  const skull = new THREE.Mesh(skullGeo, headMat);
+  skull.position.set(0, 0.172, 0);
+  skull.castShadow = true;
+  addClosedOutline(skull, outlineSkin);
+  head.add(skull);
+
+  // Subtle sculpted anime ears
+  const earGeo = new THREE.SphereGeometry(0.022, 12, 10);
+  earGeo.scale(0.42, 1.04, 0.72);
+  geosToDispose.push(earGeo);
+  for (const s of [-1, 1]) {
+    const ear = new THREE.Mesh(earGeo, skinMat);
+    ear.position.set(s * 0.104, 0.155, 0.008);
+    head.add(ear);
+  }
+
+  // Close-fitting sculpted hair base shell (hugging skull cleanly, NOT a giant sphere helmet!)
+  const crownGeo = new THREE.SphereGeometry(0.119, 28, 22);
+  crownGeo.scale(1.01, 1.02, 1.06);
+  const cPos = crownGeo.getAttribute('position') as THREE.BufferAttribute;
+  for (let i = 0; i < cPos.count; i++) {
+    const x = cPos.getX(i);
+    const y = cPos.getY(i);
+    const z = cPos.getZ(i);
+    if (z < -0.028 && y < 0.056) {
+      cPos.setY(i, 0.058 + Math.abs(x) * 0.16);
+      cPos.setZ(i, z + 0.036);
+    }
+  }
+  crownGeo.computeVertexNormals();
+  geosToDispose.push(crownGeo);
+  const crown = new THREE.Mesh(crownGeo, hairMat);
+  crown.position.set(0, 0.194, 0.016);
+  crown.castShadow = true;
+  head.add(crown);
+
+  // Layered solid single-sided curved CatmullRomCurve3 hair locks (ZERO double-sided flickering!)
+  const hairStrands: HairStrand[] = [];
+
+  if (!isRival) {
+    // 5 wispy curved forehead bangs framing her face naturally
+    const bangXs = [-0.070, -0.034, 0.0, 0.034, 0.070];
+    bangXs.forEach((bx, idx) => {
+      const geo = makeTaperedHairTube(
+        [
+          new THREE.Vector3(bx * 0.85, 0.295, -0.042),
+          new THREE.Vector3(bx * 1.02, 0.245, -0.105 + Math.abs(bx) * 0.28),
+          new THREE.Vector3(bx * 1.12, 0.182 + (idx % 2) * 0.012, -0.106 + Math.abs(bx) * 0.34),
+        ],
+        0.024, 0.021, 0.005, 1.25, 0.55, 10, 10
+      );
+      geosToDispose.push(geo);
+      const b = new THREE.Mesh(geo, hairMat);
+      b.castShadow = true;
+      head.add(b);
+    });
+
+    // 2 sculpted cheek-framing sidelocks
+    for (const s of [-1, 1]) {
+      const pivot = new THREE.Group();
+      setOrderYXZ(pivot);
+      pivot.position.set(s * 0.102, 0.242, -0.035);
+      const geo = makeTaperedHairTube(
+        [
+          new THREE.Vector3(0, 0, 0),
+          new THREE.Vector3(s * 0.015, -0.10, -0.008),
+          new THREE.Vector3(s * 0.005, -0.22, 0.018),
+        ],
+        0.028, 0.026, 0.006, 0.9, 1.1, 12, 10
+      );
+      geosToDispose.push(geo);
+      const m = new THREE.Mesh(geo, hairMat);
+      m.castShadow = true;
+      pivot.add(m);
+      head.add(pivot);
+      hairStrands.push({
+        pivot,
+        basePitch: 0.10,
+        baseRoll: 0,
+        baseYaw: 0,
+        sideOffset: s,
+        phase: s * 0.9,
+        swayScale: 0.55,
+      });
+    }
+
+    // 7 flowing layered espresso-brown back locks cascading smoothly past her shoulders & hood!
+    const backSpecs = [
+      { x: -0.098, y: 0.232, z: 0.068, yaw: -0.26, len: 0.36, r: 0.036, phase: 0.1 },
+      { x: -0.066, y: 0.242, z: 0.098, yaw: -0.16, len: 0.42, r: 0.042, phase: 0.7 },
+      { x: -0.032, y: 0.248, z: 0.114, yaw: -0.08, len: 0.46, r: 0.044, phase: 1.3 },
+      { x: 0.0,    y: 0.250, z: 0.120, yaw: 0.0,   len: 0.48, r: 0.046, phase: 1.9 },
+      { x: 0.032,  y: 0.248, z: 0.114, yaw: 0.08,  len: 0.46, r: 0.044, phase: 2.5 },
+      { x: 0.066,  y: 0.242, z: 0.098, yaw: 0.16,  len: 0.42, r: 0.042, phase: 3.1 },
+      { x: 0.098,  y: 0.232, z: 0.068, yaw: 0.26,  len: 0.36, r: 0.036, phase: 3.7 },
+    ];
+    for (const sp of backSpecs) {
+      const pivot = new THREE.Group();
+      setOrderYXZ(pivot);
+      pivot.position.set(sp.x, sp.y, sp.z);
+      const geo = makeTaperedHairTube(
+        [
+          new THREE.Vector3(0, 0, 0),
+          new THREE.Vector3(sp.x * 0.18, -sp.len * 0.36, 0.055),
+          new THREE.Vector3(sp.x * 0.32, -sp.len * 0.72, 0.115),
+          new THREE.Vector3(sp.x * 0.40, -sp.len, 0.165),
+        ],
+        sp.r, sp.r * 1.08, 0.008, 1.35, 0.58, 14, 12
+      );
+      geosToDispose.push(geo);
+      const m = new THREE.Mesh(geo, hairMat);
+      m.castShadow = true;
+      pivot.add(m);
+      head.add(pivot);
+      hairStrands.push({
+        pivot,
+        basePitch: 0.20,
+        baseRoll: 0,
+        baseYaw: sp.yaw,
+        sideOffset: sp.x / 0.1,
+        phase: sp.phase,
+        swayScale: 1.0,
+      });
+    }
+  } else {
+    // Ren's sleek swept-back short dark anime hair locks
+    const renFront = [-0.068, -0.024, 0.024, 0.068];
+    for (const bx of renFront) {
+      const geo = makeTaperedHairTube(
+        [
+          new THREE.Vector3(bx * 0.75, 0.295, -0.038),
+          new THREE.Vector3(bx * 0.95, 0.255, -0.102),
+          new THREE.Vector3(bx * 1.18, 0.215, -0.075),
+        ],
+        0.026, 0.022, 0.006, 1.25, 0.65, 8, 10
+      );
+      geosToDispose.push(geo);
+      head.add(new THREE.Mesh(geo, hairMat));
+    }
+
+    for (let i = -2; i <= 2; i++) {
+      const pivot = new THREE.Group();
+      setOrderYXZ(pivot);
+      pivot.position.set(i * 0.038, 0.242, 0.095 - Math.abs(i) * 0.014);
+      const geo = makeTaperedHairTube(
+        [
+          new THREE.Vector3(0, 0, 0),
+          new THREE.Vector3(i * 0.012, -0.055, 0.055),
+          new THREE.Vector3(i * 0.020, -0.115, 0.108),
+        ],
+        0.030, 0.024, 0.006, 1.2, 0.72, 10, 10
+      );
+      geosToDispose.push(geo);
+      const m = new THREE.Mesh(geo, hairMat);
+      m.castShadow = true;
+      pivot.add(m);
+      head.add(pivot);
+      hairStrands.push({
+        pivot,
+        basePitch: 0.26,
+        baseRoll: 0,
+        baseYaw: i * 0.14,
+        sideOffset: i * 0.4,
+        phase: i * 1.1,
+        swayScale: 0.55,
+      });
+    }
+  }
+
+  // Contact shadow disc grounded under board
+  const shadowGeo = new THREE.PlaneGeometry(1.18, 1.52);
+  geosToDispose.push(shadowGeo);
+  const shadowMat = new THREE.MeshBasicMaterial({
+    map: options.shadowTex ?? createContactShadowTexture(),
+    transparent: true,
+    opacity: 0.5,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+  });
+  matsToDispose.push(shadowMat);
+  const shadow = new THREE.Mesh(shadowGeo, shadowMat);
+  shadow.rotation.x = -Math.PI / 2;
+  shadow.position.y = 0.022;
+  shadow.renderOrder = 1;
+  root.add(shadow);
+
+  const updatePalette = (pal: TrackPalette) => {
+    const sd = new THREE.Vector3(...pal.sunDir).normalize();
+    for (const m of animMaterials) {
+      if (m.uniforms.uSunDir) m.uniforms.uSunDir.value.copy(sd);
+      if (m.uniforms.uSunColor) m.uniforms.uSunColor.value.set(pal.sunColor);
+    }
+  };
+
+  const dispose = () => {
+    for (const g of geosToDispose) g.dispose();
+    for (const m of matsToDispose) m.dispose();
+    for (const t of texturesToDispose) t.dispose();
+  };
+
+  return {
+    root,
+    bodyPivot: leanPivot,
+    leanPivot,
+    boardPivot,
+    boardMesh,
+    characterGroup,
+    wheels,
+    hips,
+    torso,
+    head,
+    hairStrands,
+    leftUpperArm: leftArm.upper,
+    leftForearm: leftArm.forearm,
+    rightUpperArm: rightArm.upper,
+    rightForearm: rightArm.forearm,
+    leftThigh: leftLeg.thigh,
+    leftShin: leftLeg.shin,
+    leftFoot: leftLeg.foot,
+    rightThigh: rightLeg.thigh,
+    rightShin: rightLeg.shin,
+    rightFoot: rightLeg.foot,
+    shadow,
+    animMaterials,
+    wasAirborne: false,
+    landingSquash: 0,
+    updatePalette,
+    dispose,
+  };
+}
+
+export function updateSkaterPose(rig: SkaterRig, pose: SkaterPoseInput, dt: number): void {
+  const safeDt = Math.min(Math.max(dt, 0.0001), 0.05);
+
+  // Smooth landing squash detection & exponential decay
+  if (rig.wasAirborne && !pose.airborne) {
+    rig.landingSquash = 1.0;
+  }
+  rig.wasAirborne = pose.airborne;
+  rig.landingSquash = expDamp(rig.landingSquash, 0, 10.5, safeDt);
+
+  // Spin wheels matched cleanly to speed
+  if (!pose.airborne) {
+    const spin = (pose.speedNorm * 26 * safeDt) / WHEEL_RADIUS;
+    for (const w of rig.wheels) {
+      w.rotation.x -= spin;
+    }
+  }
+
+  // Ground contact shadow fades smoothly during jump
+  const shScale = THREE.MathUtils.clamp(1.0 - pose.heightAboveRoad * 0.18, 0.42, 1.0);
+  rig.shadow.scale.set(shScale, shScale, 1);
+  (rig.shadow.material as THREE.MeshBasicMaterial).opacity = THREE.MathUtils.clamp(
+    0.52 - pose.heightAboveRoad * 0.11,
+    0.1,
+    0.52
+  );
+
+  // Default exact locked attachment: boardGroup y = 0, characterGroup y = DECK_TOP_Y!
+  rig.boardPivot.position.y = 0;
+
+  let boardYaw = 0;
+  let leanRoll = 0;
+  let hipY = 0.71;
+  let hipX = 0;
+  let hipZ = 0;
+  let bodyFacingYaw = -0.56;
+  let torsoX = -0.05;
+  let torsoZ = 0;
+  let flipGap = 0;
+
+  if (pose.victory) {
+    // Victory Finish: Tall straight upright pose, relaxed left arm at side & gentle right-hand cheer!
+    const wave = Math.sin(pose.time * 6.5) * 0.14;
+    const bounce = Math.abs(Math.sin(pose.time * 4.5)) * 0.018;
+
+    boardYaw = expDamp(rig.boardPivot.rotation.y, 0.06, 8, safeDt);
+    leanRoll = expDamp(rig.leanPivot.rotation.z, 0, 8, safeDt);
+
+    rig.boardMesh.position.y = expDamp(rig.boardMesh.position.y, 0, 14, safeDt);
+    rig.boardMesh.rotation.x = expDamp(rig.boardMesh.rotation.x, 0, 14, safeDt);
+    rig.boardMesh.rotation.y = expDamp(rig.boardMesh.rotation.y, 0, 14, safeDt);
+    rig.boardMesh.rotation.z = expDamp(rig.boardMesh.rotation.z, 0, 14, safeDt);
+
+    bodyFacingYaw = expDamp(rig.hips.rotation.y, -0.14, 7, safeDt);
+    hipY = expDamp(rig.hips.position.y, 0.74 + bounce, 10, safeDt);
+    hipX = expDamp(rig.hips.position.x, 0, 10, safeDt);
+    hipZ = expDamp(rig.hips.position.z, 0, 10, safeDt);
+    torsoX = expDamp(rig.torso.rotation.x, 0.0, 8, safeDt);
+    torsoZ = expDamp(rig.torso.rotation.z, wave * 0.08, 8, safeDt);
+
+    rig.leftUpperArm.rotation.x = expDamp(rig.leftUpperArm.rotation.x, 0.10, 10, safeDt);
+    rig.leftUpperArm.rotation.z = expDamp(rig.leftUpperArm.rotation.z, -0.32, 10, safeDt);
+    rig.leftForearm.rotation.x = expDamp(rig.leftForearm.rotation.x, 0.34, 10, safeDt);
+    rig.leftForearm.rotation.z = expDamp(rig.leftForearm.rotation.z, 0.05, 10, safeDt);
+    rig.rightUpperArm.rotation.x = expDamp(rig.rightUpperArm.rotation.x, 0.65, 10, safeDt);
+    rig.rightUpperArm.rotation.z = expDamp(rig.rightUpperArm.rotation.z, 0.56 + wave, 10, safeDt);
+    rig.rightForearm.rotation.x = expDamp(rig.rightForearm.rotation.x, 0.85, 10, safeDt);
+    rig.rightForearm.rotation.z = expDamp(rig.rightForearm.rotation.z, -0.12, 10, safeDt);
+
+    rig.head.rotation.x = expDamp(rig.head.rotation.x, -0.02, 8, safeDt);
+    rig.head.rotation.y = expDamp(rig.head.rotation.y, Math.sin(pose.time * 2.2) * 0.16, 8, safeDt);
+  } else {
+    const steer = pose.steer;
+    const isSlide = pose.sliding && !pose.airborne;
+    const slideSign = isSlide ? (Math.abs(pose.slideDir) > 0.1 ? Math.sign(pose.slideDir) : Math.sign(steer || 1)) : 0;
+
+    const targetBoardYaw = isSlide ? slideSign * 0.68 : steer * 0.12;
+    const targetLeanRoll = isSlide ? -slideSign * 0.24 : -steer * (0.16 + pose.speedNorm * 0.08);
+
+    boardYaw = expDamp(rig.boardPivot.rotation.y, targetBoardYaw, 10, safeDt);
+    leanRoll = expDamp(rig.leanPivot.rotation.z, targetLeanRoll, 10, safeDt);
+
+    // Airborne jump flip separation strictly while airborne!
+    if (pose.airborne && pose.trickType !== 'none') {
+      const p = THREE.MathUtils.clamp(pose.airProgress, 0, 1);
+      const ease = 1 - Math.pow(1 - p, 2.1);
+      flipGap = Math.sin(p * Math.PI) * 0.18;
+      rig.boardMesh.position.y = 0;
+      if (pose.trickType === 'kickflip') {
+        rig.boardMesh.rotation.set(Math.sin(p * Math.PI) * 0.20, 0, ease * Math.PI * 2);
+      } else {
+        rig.boardMesh.rotation.set(Math.sin(p * Math.PI) * 0.24, ease * Math.PI * 2, ease * Math.PI * 2);
+      }
+    } else {
+      flipGap = expDamp(Math.max(0, rig.characterGroup.position.y - DECK_TOP_Y), 0, 18, safeDt);
+      rig.boardMesh.position.y = expDamp(rig.boardMesh.position.y, 0, 18, safeDt);
+      rig.boardMesh.rotation.x = expDamp(rig.boardMesh.rotation.x, 0, 16, safeDt);
+      rig.boardMesh.rotation.y = expDamp(rig.boardMesh.rotation.y, 0, 16, safeDt);
+      rig.boardMesh.rotation.z = expDamp(rig.boardMesh.rotation.z, 0, 16, safeDt);
+    }
+
+    // Upright, balanced athletic downhill posture (straight spine, natural soft knee bend)
+    const squash = rig.landingSquash;
+    const bounce = pose.airborne ? 0 : Math.sin(pose.time * (8.5 + pose.speedNorm * 8.5)) * 0.008 * pose.speedNorm;
+    const targetHipY = (pose.airborne ? 0.66 : isSlide ? 0.63 : pose.tucking ? 0.66 : 0.71) + bounce - squash * 0.06;
+    const targetFacingYaw = isSlide ? -0.58 + slideSign * 0.18 : -0.58 + steer * 0.12;
+
+    hipY = expDamp(rig.hips.position.y, THREE.MathUtils.clamp(targetHipY, 0.56, 0.76), 12, safeDt);
+    hipX = expDamp(rig.hips.position.x, -steer * 0.015, 10, safeDt);
+    hipZ = expDamp(rig.hips.position.z, 0.01, 10, safeDt);
+    bodyFacingYaw = expDamp(rig.hips.rotation.y, targetFacingYaw, 10, safeDt);
+
+    // Negative X rotation = natural slight forward lean (-Z); near-zero = straight upright torso!
+    const targetTorsoX = pose.airborne ? -0.09 : isSlide ? -0.14 : pose.tucking ? -0.17 : -0.05;
+    torsoX = expDamp(rig.torso.rotation.x, targetTorsoX - squash * 0.08, 12, safeDt);
+    torsoZ = expDamp(rig.torso.rotation.z, -steer * 0.04, 10, safeDt);
+
+    // Natural relaxed downward arms with gentle elbow bend (NEVER horizontal T-pose!)
+    if (isSlide) {
+      const flutter = Math.sin(pose.time * 8.0) * 0.025;
+      rig.leftUpperArm.rotation.x = expDamp(rig.leftUpperArm.rotation.x, 0.18 + flutter, 11, safeDt);
+      rig.leftUpperArm.rotation.z = expDamp(rig.leftUpperArm.rotation.z, -0.46 + steer * 0.08, 11, safeDt);
+      rig.leftForearm.rotation.x = expDamp(rig.leftForearm.rotation.x, 0.38, 11, safeDt);
+      rig.leftForearm.rotation.z = expDamp(rig.leftForearm.rotation.z, 0.04, 11, safeDt);
+      rig.rightUpperArm.rotation.x = expDamp(rig.rightUpperArm.rotation.x, -0.06 - flutter, 11, safeDt);
+      rig.rightUpperArm.rotation.z = expDamp(rig.rightUpperArm.rotation.z, 0.46 + steer * 0.08, 11, safeDt);
+      rig.rightForearm.rotation.x = expDamp(rig.rightForearm.rotation.x, 0.34, 11, safeDt);
+      rig.rightForearm.rotation.z = expDamp(rig.rightForearm.rotation.z, -0.04, 11, safeDt);
+    } else if (pose.airborne) {
+      rig.leftUpperArm.rotation.x = expDamp(rig.leftUpperArm.rotation.x, 0.16, 12, safeDt);
+      rig.leftUpperArm.rotation.z = expDamp(rig.leftUpperArm.rotation.z, -0.44, 12, safeDt);
+      rig.leftForearm.rotation.x = expDamp(rig.leftForearm.rotation.x, 0.42, 12, safeDt);
+      rig.leftForearm.rotation.z = expDamp(rig.leftForearm.rotation.z, 0.06, 12, safeDt);
+      rig.rightUpperArm.rotation.x = expDamp(rig.rightUpperArm.rotation.x, 0.08, 12, safeDt);
+      rig.rightUpperArm.rotation.z = expDamp(rig.rightUpperArm.rotation.z, 0.44, 12, safeDt);
+      rig.rightForearm.rotation.x = expDamp(rig.rightForearm.rotation.x, 0.42, 12, safeDt);
+      rig.rightForearm.rotation.z = expDamp(rig.rightForearm.rotation.z, -0.06, 12, safeDt);
+    } else {
+      const armSway = steer * 0.08;
+      const flutter = Math.sin(pose.time * 6.8) * 0.03 * pose.speedNorm;
+      const fwd = pose.tucking ? 0.18 : 0.10;
+      rig.leftUpperArm.rotation.x = expDamp(rig.leftUpperArm.rotation.x, fwd + flutter, 10, safeDt);
+      rig.leftUpperArm.rotation.z = expDamp(rig.leftUpperArm.rotation.z, -0.34 + armSway, 10, safeDt);
+      rig.leftForearm.rotation.x = expDamp(rig.leftForearm.rotation.x, pose.tucking ? 0.52 : 0.34, 10, safeDt);
+      rig.leftForearm.rotation.z = expDamp(rig.leftForearm.rotation.z, 0.04, 10, safeDt);
+
+      rig.rightUpperArm.rotation.x = expDamp(rig.rightUpperArm.rotation.x, (pose.tucking ? 0.12 : -0.04) - flutter, 10, safeDt);
+      rig.rightUpperArm.rotation.z = expDamp(rig.rightUpperArm.rotation.z, 0.34 + armSway, 10, safeDt);
+      rig.rightForearm.rotation.x = expDamp(rig.rightForearm.rotation.x, pose.tucking ? 0.46 : 0.28, 10, safeDt);
+      rig.rightForearm.rotation.z = expDamp(rig.rightForearm.rotation.z, -0.04, 10, safeDt);
+    }
+
+    rig.head.rotation.x = expDamp(rig.head.rotation.x, -targetTorsoX * 0.85, 10, safeDt);
+    rig.head.rotation.y = expDamp(rig.head.rotation.y, -bodyFacingYaw * 0.88 + steer * 0.18, 10, safeDt);
+  }
+
+  // Apply unified transforms in exact 'YXZ' order
+  rig.boardPivot.rotation.set(0, boardYaw, 0);
+  rig.leanPivot.rotation.set(0, 0, leanRoll);
+  rig.characterGroup.position.set(0, DECK_TOP_Y + flipGap, 0);
+  rig.hips.position.set(hipX, hipY, hipZ);
+  rig.hips.rotation.set(0, bodyFacingYaw, 0);
+  rig.torso.rotation.set(torsoX, 0, torsoZ);
+
+  // EXACT 2-Bone Analytic IK: lock BOTH sneaker soles directly onto the front & rear truck bolts!
+  const sinB = Math.sin(boardYaw);
+  const cosB = Math.cos(boardYaw);
+  _ankleL.set(-FOOT_BOLT_Z * sinB, ANKLE_HEIGHT, -FOOT_BOLT_Z * cosB); // front truck bolts!
+  _ankleR.set(FOOT_BOLT_Z * sinB, ANKLE_HEIGHT, FOOT_BOLT_Z * cosB);   // rear truck bolts!
+
+  const hipHalfW = 0.090;
+  const sinH = Math.sin(bodyFacingYaw);
+  const cosH = Math.cos(bodyFacingYaw);
+  // Three.js Y-rotation of (side*hipHalfW, -0.04, 0) around Y axis:
+  _hipL.set(hipX - hipHalfW * cosH, hipY - 0.04, hipZ + hipHalfW * sinH);
+  _hipR.set(hipX + hipHalfW * cosH, hipY - 0.04, hipZ - hipHalfW * sinH);
+
+  // Natural surf-stance foot angle across the deck width matching front-left / rear-right hip orientation
+  const frontFootYaw = pose.victory ? boardYaw - 0.16 : boardYaw - 1.16;
+  const rearFootYaw = pose.victory ? boardYaw + 0.12 : boardYaw - 1.32;
+  solveLegIK(rig.leftThigh, rig.leftShin, rig.leftFoot, _hipL, _ankleL, bodyFacingYaw, frontFootYaw, -1);
+  solveLegIK(rig.rightThigh, rig.rightShin, rig.rightFoot, _hipR, _ankleR, bodyFacingYaw, rearFootYaw, 1);
+
+  // Smooth exponential-damped trailing hair sway
+  if (rig.hairStrands.length > 0) {
+    const sp = THREE.MathUtils.clamp(pose.speedNorm, 0.08, 1.25);
+    const windPitch = pose.victory ? 0.16 : 0.28 + sp * 0.42 + (pose.airborne ? 0.18 : 0);
+    const sideWhip = pose.victory ? 0 : (-pose.steer * 0.34 + (pose.sliding ? -pose.slideDir * 0.34 : 0));
+
+    for (const s of rig.hairStrands) {
+      const wave = Math.sin(pose.time * (8.5 + sp * 7.5) + s.phase) * (0.045 + sp * 0.075) * s.swayScale;
+      s.pivot.rotation.x = expDamp(s.pivot.rotation.x, s.basePitch + windPitch + wave * 0.45, 9, safeDt);
+      s.pivot.rotation.z = expDamp(s.pivot.rotation.z, s.baseRoll + sideWhip * s.swayScale + wave * 0.6, 8.5, safeDt);
+      s.pivot.rotation.y = expDamp(s.pivot.rotation.y, s.baseYaw + sideWhip * 0.14 * s.sideOffset, 8.5, safeDt);
+    }
+  }
+}
+
+export type VehicleKind = 'camperVan' | 'sedan' | 'coupe' | 'suv' | 'keiTruck';
+
+// Composite multi-part retro Japanese vehicles (zero single-box placeholders!)
+export function createRetroVehicle(kind: VehicleKind): { group: THREE.Group; wheels: THREE.Mesh[]; width: number; length: number; height: number } {
+  const group = new THREE.Group();
+  const wheels: THREE.Mesh[] = [];
+
+  const glassMat = new THREE.MeshStandardMaterial({
+    color: 0x22384f,
+    roughness: 0.08,
+    metalness: 0.65,
+  });
+  const tireMat = new THREE.MeshStandardMaterial({ color: 0x1e2228, roughness: 0.9, metalness: 0.0 });
+  const rimMat = new THREE.MeshStandardMaterial({ color: 0xdce4ee, roughness: 0.28, metalness: 0.85 });
+  const chromeMat = new THREE.MeshStandardMaterial({ color: 0xe6edf5, roughness: 0.2, metalness: 0.9 });
+  const lightMat = new THREE.MeshBasicMaterial({ color: 0xfff3c4 });
+  const tailMat = new THREE.MeshBasicMaterial({ color: 0xe62e2e });
+
+  const addWheel = (x: number, y: number, z: number, radius = 0.34, width = 0.24) => {
+    const wGeo = new THREE.CylinderGeometry(radius, radius, width, 14).rotateZ(Math.PI / 2);
+    const w = new THREE.Mesh(wGeo, tireMat);
+    w.position.set(x, y, z);
+    w.castShadow = true;
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.56, radius * 0.56, width + 0.02, 10).rotateZ(Math.PI / 2), rimMat);
+    w.add(hub);
+    group.add(w);
+    wheels.push(w);
+  };
+
+  let width = 1.95;
+  let length = 4.4;
+  let height = 1.65;
+
+  if (kind === 'camperVan') {
+    // Iconic mint-green vintage camper van with cream upper cabin & roof rack + surfboard!
+    width = 2.02;
+    length = 4.65;
+    height = 2.22;
+    const mintMat = new THREE.MeshStandardMaterial({ color: 0x52c4a0, roughness: 0.34, metalness: 0.15 });
+    const creamMat = new THREE.MeshStandardMaterial({ color: 0xf4f0e2, roughness: 0.38, metalness: 0.08 });
+
+    const lower = new THREE.Mesh(new THREE.BoxGeometry(1.98, 0.92, 4.55), mintMat);
+    lower.position.y = 0.78;
+    lower.castShadow = true;
+    group.add(lower);
+
+    const upper = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.86, 4.35), creamMat);
+    upper.position.y = 1.64;
+    upper.castShadow = true;
+    group.add(upper);
+
+    // Rounded roof cap
+    const roof = new THREE.Mesh(new THREE.BoxGeometry(1.82, 0.18, 4.18), creamMat);
+    roof.position.y = 2.12;
+    group.add(roof);
+
+    // Roof rack + wooden slats + surfboard
+    const rack = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.08, 2.35), chromeMat);
+    rack.position.set(0, 2.25, 0.35);
+    group.add(rack);
+    const surf = new THREE.Mesh(
+      new THREE.CapsuleGeometry(0.18, 2.4, 4, 8).rotateX(Math.PI / 2),
+      new THREE.MeshStandardMaterial({ color: 0xf4b942, roughness: 0.3 })
+    );
+    surf.scale.set(1.3, 0.28, 1.0);
+    surf.position.set(-0.38, 2.34, 0.2);
+    group.add(surf);
+
+    // Windows band
+    const winFront = new THREE.Mesh(new THREE.BoxGeometry(1.74, 0.56, 0.08), glassMat);
+    winFront.position.set(0, 1.64, -2.18);
+    group.add(winFront);
+    for (const s of [-1, 1]) {
+      const sideWin = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.52, 3.6), glassMat);
+      sideWin.position.set(s * 0.95, 1.64, 0.05);
+      group.add(sideWin);
+    }
+
+    // Chrome bumpers & round headlights
+    const bumpF = new THREE.Mesh(new THREE.BoxGeometry(2.06, 0.18, 0.18), chromeMat);
+    bumpF.position.set(0, 0.42, -2.32);
+    group.add(bumpF);
+    const bumpB = bumpF.clone();
+    bumpB.position.z = 2.32;
+    group.add(bumpB);
+    for (const s of [-1, 1]) {
+      const hl = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.13, 0.08, 10).rotateX(Math.PI / 2), lightMat);
+      hl.position.set(s * 0.66, 0.86, -2.29);
+      group.add(hl);
+      const tl = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.14, 0.08), tailMat);
+      tl.position.set(s * 0.72, 0.78, 2.29);
+      group.add(tl);
+    }
+    addWheel(-0.96, 0.36, -1.35, 0.36);
+    addWheel(0.96, 0.36, -1.35, 0.36);
+    addWheel(-0.96, 0.36, 1.35, 0.36);
+    addWheel(0.96, 0.36, 1.35, 0.36);
+  } else if (kind === 'keiTruck') {
+    // Authentic white Japanese kei mini-truck with cab + flat cargo bed + wooden rails + crates!
+    width = 1.68;
+    length = 3.75;
+    height = 1.82;
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0xf4f6f8, roughness: 0.36, metalness: 0.1 });
+    const woodMat = new THREE.MeshStandardMaterial({ color: 0xc2935c, roughness: 0.85, metalness: 0.0 });
+    const tarpMat = new THREE.MeshStandardMaterial({ color: 0x3a7dd6, roughness: 0.72, metalness: 0.0 });
+
+    const cab = new THREE.Mesh(new THREE.BoxGeometry(1.62, 1.44, 1.48), bodyMat);
+    cab.position.set(0, 1.08, -1.06);
+    cab.castShadow = true;
+    group.add(cab);
+
+    const windshield = new THREE.Mesh(new THREE.BoxGeometry(1.46, 0.56, 0.08), glassMat);
+    windshield.position.set(0, 1.44, -1.8);
+    windshield.rotation.x = 0.08;
+    group.add(windshield);
+
+    const bed = new THREE.Mesh(new THREE.BoxGeometry(1.64, 0.36, 2.15), bodyMat);
+    bed.position.set(0, 0.62, 0.76);
+    bed.castShadow = true;
+    group.add(bed);
+
+    // Side rails & cargo crate
+    for (const s of [-1, 1]) {
+      const rail = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.34, 2.12), bodyMat);
+      rail.position.set(s * 0.78, 0.94, 0.76);
+      group.add(rail);
+    }
+    const crate = new THREE.Mesh(new THREE.BoxGeometry(1.22, 0.55, 1.1), woodMat);
+    crate.position.set(0, 1.06, 0.45);
+    crate.castShadow = true;
+    group.add(crate);
+    const tarp = new THREE.Mesh(new THREE.BoxGeometry(1.26, 0.24, 0.75), tarpMat);
+    tarp.position.set(0, 0.96, 1.32);
+    group.add(tarp);
+
+    for (const s of [-1, 1]) {
+      const hl = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.16, 0.08), lightMat);
+      hl.position.set(s * 0.56, 0.72, -1.81);
+      group.add(hl);
+    }
+    addWheel(-0.78, 0.29, -1.08, 0.29, 0.2);
+    addWheel(0.78, 0.29, -1.08, 0.29, 0.2);
+    addWheel(-0.78, 0.29, 1.12, 0.29, 0.2);
+    addWheel(0.78, 0.29, 1.12, 0.29, 0.2);
+  } else if (kind === 'coupe') {
+    // Sunny yellow retro coastal coupe with sloped fastback & spoiler
+    width = 1.88;
+    length = 4.25;
+    height = 1.34;
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0xf4c838, roughness: 0.28, metalness: 0.22 });
+    const hull = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.58, 4.18), bodyMat);
+    hull.position.y = 0.58;
+    hull.castShadow = true;
+    group.add(hull);
+    const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.46, 1.98), bodyMat);
+    cabin.position.set(0, 1.08, 0.12);
+    cabin.castShadow = true;
+    group.add(cabin);
+    const win = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.36, 2.08), glassMat);
+    win.position.set(0, 1.06, 0.12);
+    group.add(win);
+    const wing = new THREE.Mesh(new THREE.BoxGeometry(1.68, 0.06, 0.24), bodyMat);
+    wing.position.set(0, 1.02, 1.88);
+    group.add(wing);
+    for (const s of [-1, 1]) {
+      const hl = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.14, 0.08), lightMat);
+      hl.position.set(s * 0.62, 0.64, -2.1);
+      group.add(hl);
+    }
+    addWheel(-0.88, 0.32, -1.25, 0.32);
+    addWheel(0.88, 0.32, -1.25, 0.32);
+    addWheel(-0.88, 0.32, 1.25, 0.32);
+    addWheel(0.88, 0.32, 1.25, 0.32);
+  } else if (kind === 'suv') {
+    // Dark slate-blue boxy Japanese SUV with roof rails
+    width = 2.02;
+    length = 4.45;
+    height = 1.88;
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0x2c3e56, roughness: 0.32, metalness: 0.3 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: 0x1e252f, roughness: 0.7, metalness: 0.1 });
+    const lower = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.74, 4.38), bodyMat);
+    lower.position.y = 0.72;
+    lower.castShadow = true;
+    group.add(lower);
+    const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.76, 3.05), bodyMat);
+    cabin.position.set(0, 1.44, 0.48);
+    cabin.castShadow = true;
+    group.add(cabin);
+    const win = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.56, 2.86), glassMat);
+    win.position.set(0, 1.46, 0.46);
+    group.add(win);
+    const grille = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.32, 0.09), trimMat);
+    grille.position.set(0, 0.76, -2.2);
+    group.add(grille);
+    for (const s of [-1, 1]) {
+      const hl = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.18, 0.08), lightMat);
+      hl.position.set(s * 0.74, 0.78, -2.2);
+      group.add(hl);
+      const rail = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.08, 2.5), chromeMat);
+      rail.position.set(s * 0.72, 1.88, 0.5);
+      group.add(rail);
+    }
+    addWheel(-0.98, 0.38, -1.38, 0.38, 0.28);
+    addWheel(0.98, 0.38, -1.38, 0.38, 0.28);
+    addWheel(-0.98, 0.38, 1.38, 0.38, 0.28);
+    addWheel(0.98, 0.38, 1.38, 0.38, 0.28);
+  } else {
+    // Boxy white 80s Japanese sedan
+    width = 1.9;
+    length = 4.48;
+    height = 1.48;
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0xf0f4f8, roughness: 0.3, metalness: 0.18 });
+    const lower = new THREE.Mesh(new THREE.BoxGeometry(1.88, 0.62, 4.4), bodyMat);
+    lower.position.y = 0.62;
+    lower.castShadow = true;
+    group.add(lower);
+    const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.64, 0.54, 2.28), bodyMat);
+    cabin.position.set(0, 1.18, 0.08);
+    cabin.castShadow = true;
+    group.add(cabin);
+    const win = new THREE.Mesh(new THREE.BoxGeometry(1.58, 0.42, 2.38), glassMat);
+    win.position.set(0, 1.16, 0.08);
+    group.add(win);
+    const bumpF = new THREE.Mesh(new THREE.BoxGeometry(1.94, 0.16, 0.18), chromeMat);
+    bumpF.position.set(0, 0.38, -2.24);
+    group.add(bumpF);
+    for (const s of [-1, 1]) {
+      const hl = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.16, 0.08), lightMat);
+      hl.position.set(s * 0.62, 0.68, -2.21);
+      group.add(hl);
+      const tl = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.14, 0.08), tailMat);
+      tl.position.set(s * 0.62, 0.68, 2.21);
+      group.add(tl);
+    }
+    addWheel(-0.9, 0.33, -1.32, 0.33);
+    addWheel(0.9, 0.33, -1.32, 0.33);
+    addWheel(-0.9, 0.33, 1.32, 0.33);
+    addWheel(0.9, 0.33, 1.32, 0.33);
+  }
+
+  return { group, wheels, width, length, height };
+}
+
+// Grand vermilion-red Japanese Torii Gate spanning the entire coastal road finish line
+export function createToriiGate(roadWidth: number, palette: TrackPalette): THREE.Group {
+  const group = new THREE.Group();
+  const vermilion = new THREE.MeshStandardMaterial({
+    color: palette.toriiColor,
+    roughness: 0.38,
+    metalness: 0.06,
+  });
+  const blackCap = new THREE.MeshStandardMaterial({
+    color: 0x1d2028,
+    roughness: 0.32,
+    metalness: 0.25,
+  });
+  const stoneMat = new THREE.MeshStandardMaterial({
+    color: 0x5c646e,
+    roughness: 0.88,
+    metalness: 0.0,
+  });
+  const plaqueMat = new THREE.MeshStandardMaterial({
+    map: createToriiPlaqueTexture(),
+    roughness: 0.35,
+    metalness: 0.2,
+  });
+
+  const halfSpan = roadWidth * 0.5 + 1.05;
+  const pillarH = 9.4;
+
+  // Pillars + black stone pedestals
+  for (const s of [-1, 1]) {
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.56, 0.72, 1.35, 12), stoneMat);
+    base.position.set(s * halfSpan, 0.65, 0);
+    base.castShadow = true;
+    group.add(base);
+
+    const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.46, pillarH, 14), vermilion);
+    pillar.position.set(s * (halfSpan - 0.14), pillarH * 0.5 + 0.55, 0);
+    pillar.rotation.z = s * 0.032; // subtle authentic inward batter lean
+    pillar.castShadow = true;
+    group.add(pillar);
+  }
+
+  // Lower crossbeam (nuki)
+  const nuki = new THREE.Mesh(new THREE.BoxGeometry(halfSpan * 2 + 2.8, 0.58, 0.44), vermilion);
+  nuki.position.set(0, 7.65, 0);
+  nuki.castShadow = true;
+  group.add(nuki);
+
+  // Upper lintel (kasagi) with graceful upward curving eaves
+  const kasagiCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-(halfSpan + 2.65), 10.25, 0),
+    new THREE.Vector3(-(halfSpan * 0.55), 9.65, 0),
+    new THREE.Vector3(0, 9.52, 0),
+    new THREE.Vector3(halfSpan * 0.55, 9.65, 0),
+    new THREE.Vector3(halfSpan + 2.65, 10.25, 0),
+  ]);
+  const kasagi = new THREE.Mesh(
+    new THREE.TubeGeometry(kasagiCurve, 24, 0.44, 10, false),
+    vermilion
+  );
+  kasagi.scale.set(1, 0.72, 1.28);
+  kasagi.castShadow = true;
+  group.add(kasagi);
+
+  // Glossy black roof cap along top of kasagi
+  const cap = new THREE.Mesh(
+    new THREE.TubeGeometry(kasagiCurve, 24, 0.46, 10, false),
+    blackCap
+  );
+  cap.scale.set(1.01, 0.34, 1.44);
+  cap.position.y = 0.34;
+  group.add(cap);
+
+  // Central tablet plaque (海風)
+  const plaque = new THREE.Mesh(new THREE.BoxGeometry(1.15, 1.65, 0.2), plaqueMat);
+  plaque.position.set(0, 8.58, 0);
+  group.add(plaque);
+
+  return group;
+}
+
+// Create traffic cone & barrier reusable factories
+export function createConeMesh(): THREE.Group {
+  const g = new THREE.Group();
+  const orangeMat = new THREE.MeshStandardMaterial({ color: 0xff5e1a, roughness: 0.42, metalness: 0.05 });
+  const whiteMat = new THREE.MeshStandardMaterial({ color: 0xf8f9fc, roughness: 0.35, metalness: 0.05 });
+  const base = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.06, 0.46), orangeMat);
+  base.position.y = 0.03;
+  g.add(base);
+  const cone = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.68, 12), orangeMat);
+  cone.position.y = 0.38;
+  cone.castShadow = true;
+  g.add(cone);
+  const stripe = new THREE.Mesh(new THREE.CylinderGeometry(0.088, 0.125, 0.16, 12), whiteMat);
+  stripe.position.y = 0.44;
+  g.add(stripe);
+  return g;
+}
+
+export function createBarrierMesh(barrierTex: THREE.CanvasTexture): THREE.Group {
+  const g = new THREE.Group();
+  const frameMat = new THREE.MeshStandardMaterial({ color: 0xd9dce2, roughness: 0.5, metalness: 0.4 });
+  const boardMat = new THREE.MeshStandardMaterial({ map: barrierTex, roughness: 0.45, metalness: 0.05 });
+
+  for (const s of [-0.92, 0.92]) {
+    const legF = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.02, 0.08), frameMat);
+    legF.position.set(s, 0.48, -0.18);
+    legF.rotation.x = 0.24;
+    legF.castShadow = true;
+    g.add(legF);
+    const legB = legF.clone();
+    legB.position.z = 0.18;
+    legB.rotation.x = -0.24;
+    g.add(legB);
+  }
+  const board = new THREE.Mesh(new THREE.BoxGeometry(2.28, 0.46, 0.11), boardMat);
+  board.position.y = 0.72;
+  board.castShadow = true;
+  g.add(board);
+  return g;
+}
+
+// Zero-dependency BufferGeometry merger for crisp InstancedMesh prototypes
+function mergeGeometriesSimple(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  let totalVerts = 0;
+  let totalIdx = 0;
+  const prepared = geos.map((raw) => {
+    const g = raw.index ? raw : raw;
+    const pos = g.getAttribute('position') as THREE.BufferAttribute;
+    if (!g.getAttribute('normal')) g.computeVertexNormals();
+    const norm = g.getAttribute('normal') as THREE.BufferAttribute;
+    const uv = g.getAttribute('uv') as THREE.BufferAttribute | undefined;
+    const idx = g.getIndex();
+    totalVerts += pos.count;
+    totalIdx += idx ? idx.count : pos.count;
+    return { pos, norm, uv, idx };
+  });
+
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  const uvs = new Float32Array(totalVerts * 2);
+  const indices = new Uint32Array(totalIdx);
+
+  let vOffset = 0;
+  let iOffset = 0;
+  for (const p of prepared) {
+    const count = p.pos.count;
+    for (let i = 0; i < count; i++) {
+      const vi = (vOffset + i) * 3;
+      positions[vi] = p.pos.getX(i);
+      positions[vi + 1] = p.pos.getY(i);
+      positions[vi + 2] = p.pos.getZ(i);
+
+      normals[vi] = p.norm.getX(i);
+      normals[vi + 1] = p.norm.getY(i);
+      normals[vi + 2] = p.norm.getZ(i);
+
+      const ui = (vOffset + i) * 2;
+      if (p.uv) {
+        uvs[ui] = p.uv.getX(i);
+        uvs[ui + 1] = p.uv.getY(i);
+      } else {
+        uvs[ui] = 0.5;
+        uvs[ui + 1] = 0.5;
+      }
+    }
+
+    if (p.idx) {
+      for (let i = 0; i < p.idx.count; i++) {
+        indices[iOffset + i] = p.idx.getX(i) + vOffset;
+      }
+      iOffset += p.idx.count;
+    } else {
+      for (let i = 0; i < count; i++) {
+        indices[iOffset + i] = vOffset + i;
+      }
+      iOffset += count;
+    }
+    vOffset += count;
+  }
+
+  for (const g of geos) g.dispose();
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  merged.setIndex(new THREE.BufferAttribute(indices, 1));
+  return merged;
+}
+
+// Build a gracefully tapered curved tube (trunk / bough) with smooth bark UVs
+function buildTaperedBranch(
+  points: THREE.Vector3[],
+  rStart: number,
+  rEnd: number,
+  tubularSegs: number,
+  radialSegs: number
+): THREE.BufferGeometry {
+  const curve = new THREE.CatmullRomCurve3(points);
+  const geo = new THREE.TubeGeometry(curve, tubularSegs, 1, radialSegs, false);
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+  const center = new THREE.Vector3();
+  const v = new THREE.Vector3();
+
+  for (let t = 0; t <= tubularSegs; t++) {
+    const frac = t / tubularSegs;
+    curve.getPointAt(frac, center);
+    const radius = rStart * Math.pow(Math.max(0.05, rEnd / Math.max(rStart, 0.01)), frac);
+    for (let r = 0; r <= radialSegs; r++) {
+      const idx = t * (radialSegs + 1) + r;
+      v.fromBufferAttribute(pos, idx).sub(center).multiplyScalar(radius).add(center);
+      pos.setXYZ(idx, v.x, v.y, v.z);
+    }
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// Build an arched, gently domed organic leaf-frond cluster pad (zero flat square billboards or bare spheres!)
+function buildArchedFrondPad(
+  cx: number,
+  cy: number,
+  cz: number,
+  radius: number,
+  domeHeight: number,
+  yaw: number,
+  tiltX: number,
+  tiltZ: number
+): THREE.BufferGeometry[] {
+  const parts: THREE.BufferGeometry[] = [];
+  const makeCap = (sx: number, sz: number, rotY: number, pitch: number, yOff: number, curveAmt: number) => {
+    const p = new THREE.PlaneGeometry(radius * sx, radius * sz, 3, 3);
+    const pos = p.getAttribute('position') as THREE.BufferAttribute;
+    const norm = p.getAttribute('normal') as THREE.BufferAttribute;
+    for (let i = 0; i < pos.count; i++) {
+      const px = pos.getX(i);
+      const py = pos.getY(i);
+      const distSq = (px * px + py * py) / Math.max(0.01, radius * radius * 0.52);
+      pos.setZ(i, domeHeight * (1 - distSq * curveAmt));
+    }
+    p.rotateX(-Math.PI / 2 + pitch);
+    p.rotateY(rotY);
+    p.rotateX(tiltX);
+    p.rotateZ(tiltZ);
+    p.translate(cx, cy + yOff, cz);
+    p.computeVertexNormals();
+    // Softly blend vertex normals upward away from tree core for lush painterly anime canopy shading
+    const dir = new THREE.Vector3();
+    for (let i = 0; i < pos.count; i++) {
+      dir.set(pos.getX(i) - cx, Math.max(0.4, pos.getY(i) - (cy - domeHeight * 1.15)), pos.getZ(i) - cz);
+      if (dir.lengthSq() > 1e-6) dir.normalize();
+      norm.setXYZ(
+        i,
+        norm.getX(i) * 0.35 + dir.x * 0.65,
+        norm.getY(i) * 0.35 + dir.y * 0.65,
+        norm.getZ(i) * 0.35 + dir.z * 0.65
+      );
+    }
+    norm.needsUpdate = true;
+    return p;
+  };
+
+  // Horizontal overlapping saucer dome + angled skirt cap + two crossed pitched frond sheets
+  parts.push(makeCap(2.25, 2.08, yaw, 0.06, 0.14, 0.58));
+  parts.push(makeCap(1.92, 1.88, yaw + 1.05, -0.14, -0.18, 0.42));
+  parts.push(makeCap(2.1, 1.38, yaw + 0.42, 0.92, -0.05, 0.25));
+  parts.push(makeCap(1.95, 1.32, yaw + 2.02, -0.88, -0.08, 0.25));
+  return parts;
+}
+
+export interface TreePrototype {
+  woodGeo: THREE.BufferGeometry;
+  canopyGeo: THREE.BufferGeometry;
+}
+
+// Generate 4 distinct organic Japanese coastal black-pine & mountain cedar prototypes
+// Each tree has curved tapered trunk, forked boughs, and 10–14 layered scalloped leaf-pad clusters!
+export function buildCoastalPinePrototypes(): TreePrototype[] {
+  const specs = [
+    { h: 8.6, leanX: 0.95, leanZ: 0.28, rBase: 0.34, tiers: 4, spread: 3.1, seed: 1.1 },
+    { h: 10.2, leanX: -0.62, leanZ: 0.55, rBase: 0.38, tiers: 5, spread: 2.65, seed: 3.4 }, // tall cedar
+    { h: 7.4, leanX: 1.25, leanZ: -0.45, rBase: 0.32, tiers: 4, spread: 3.45, seed: 6.2 }, // windswept coastal pine
+    { h: 9.2, leanX: -0.85, leanZ: -0.32, rBase: 0.35, tiers: 4, spread: 2.95, seed: 9.7 },
+  ];
+
+  return specs.map((sp) => {
+    const woodParts: THREE.BufferGeometry[] = [];
+    const leafParts: THREE.BufferGeometry[] = [];
+
+    let s = Math.floor(sp.seed * 997);
+    const rand = () => {
+      s = (s * 16807) % 2147483647;
+      return (s - 1) / 2147483646;
+    };
+
+    // Main curved tapering trunk
+    const trunkPts = [
+      new THREE.Vector3(0, -0.25, 0),
+      new THREE.Vector3(sp.leanX * 0.22, sp.h * 0.28, sp.leanZ * 0.18),
+      new THREE.Vector3(sp.leanX * 0.62, sp.h * 0.58, sp.leanZ * 0.54),
+      new THREE.Vector3(sp.leanX * 0.92, sp.h * 0.86, sp.leanZ * 0.84),
+    ];
+    woodParts.push(buildTaperedBranch(trunkPts, sp.rBase, 0.08, 9, 7));
+    const trunkCurve = new THREE.CatmullRomCurve3(trunkPts);
+
+    // Tiered forked horizontal/ascending coastal pine boughs + asymmetric canopy pads
+    let padCount = 0;
+    for (let t = 0; t < sp.tiers; t++) {
+      const frac = 0.42 + (t / Math.max(1, sp.tiers - 1)) * 0.44;
+      const origin = trunkCurve.getPointAt(Math.min(0.96, frac));
+      const boughsInTier = t === sp.tiers - 1 ? 2 : 3;
+      const tierScale = 1.0 - (t / sp.tiers) * 0.46;
+
+      for (let b = 0; b < boughsInTier; b++) {
+        const ang = sp.seed + t * 1.48 + (b / boughsInTier) * Math.PI * 2 + (rand() - 0.5) * 0.55;
+        const reach = sp.spread * tierScale * (0.78 + rand() * 0.36);
+        const lift = 0.22 + (t / sp.tiers) * 0.55 + (rand() - 0.35) * 0.35;
+        const mid = new THREE.Vector3(
+          origin.x + Math.cos(ang) * reach * 0.54,
+          origin.y + lift * 0.32,
+          origin.z + Math.sin(ang) * reach * 0.54
+        );
+        const tip = new THREE.Vector3(
+          origin.x + Math.cos(ang) * reach,
+          origin.y + lift,
+          origin.z + Math.sin(ang) * reach
+        );
+        woodParts.push(
+          buildTaperedBranch([origin.clone(), mid, tip], sp.rBase * 0.34 * tierScale + 0.04, 0.03, 5, 5)
+        );
+
+        // Cluster organic arched frond pad right at tip of forked bough
+        const padRad = (1.18 + rand() * 0.38) * (0.76 + tierScale * 0.52);
+        const padH = 0.42 + rand() * 0.22;
+        leafParts.push(
+          ...buildArchedFrondPad(
+            tip.x,
+            tip.y + 0.14,
+            tip.z,
+            padRad,
+            padH,
+            ang,
+            (rand() - 0.5) * 0.18,
+            (rand() - 0.5) * 0.18
+          )
+        );
+        padCount++;
+      }
+    }
+
+    // Lush crown cap at very top of trunk
+    const apex = trunkCurve.getPointAt(0.98);
+    leafParts.push(
+      ...buildArchedFrondPad(apex.x, apex.y + 0.35, apex.z, 1.38, 0.56, sp.seed, 0, 0)
+    );
+    if (padCount < 10) {
+      const upper = trunkCurve.getPointAt(0.84);
+      leafParts.push(
+        ...buildArchedFrondPad(upper.x + 0.35, upper.y + 0.25, upper.z - 0.25, 1.22, 0.45, sp.seed + 1.2, 0.08, -0.06)
+      );
+    }
+
+    return {
+      woodGeo: mergeGeometriesSimple(woodParts),
+      canopyGeo: mergeGeometriesSimple(leafParts),
+    };
+  });
+}
+
+// Organic low broadleaf shrub / embankment bush built from crossed curved frond sprays
+export function buildHillsideShrubGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  parts.push(...buildArchedFrondPad(0, 0.48, 0, 0.88, 0.38, 0.2, 0.06, -0.05));
+  parts.push(...buildArchedFrondPad(0.55, 0.36, 0.22, 0.66, 0.28, 1.4, -0.08, 0.12));
+  parts.push(...buildArchedFrondPad(-0.48, 0.34, -0.26, 0.72, 0.32, 2.7, 0.1, 0.08));
+  return mergeGeometriesSimple(parts);
+}
+
+// Multi-ridge sweeping coastal mountain silhouette ribbon (sharp jagged crests + rolling forested shoulders)
+export function buildMountainRangeGeometry(opts: {
+  radius: number;
+  arcStart: number;
+  arcEnd: number;
+  centerX: number;
+  centerZ: number;
+  baseY: number;
+  maxHeight: number;
+  depth: number;
+  seed: number;
+  segs?: number;
+}): THREE.BufferGeometry {
+  const segs = opts.segs ?? 96;
+  const rows = 8; // slope profile from ocean foot -> jagged crest -> back shoulder
+  const pos = new Float32Array((segs + 1) * rows * 3);
+  const idx: number[] = [];
+
+  const ridgeNoise = (x: number, seed: number) => {
+    const n1 = 1 - Math.abs(Math.sin(x * 1.15 + seed));
+    const n2 = 1 - Math.abs(Math.sin(x * 2.72 + seed * 1.7 + 0.8));
+    const n3 = Math.sin(x * 5.8 + seed * 2.9) * 0.5 + 0.5;
+    const n4 = 1 - Math.abs(Math.sin(x * 11.3 - seed * 0.9));
+    return n1 * n1 * 0.46 + n2 * 0.28 + n3 * 0.16 + n4 * 0.10;
+  };
+
+  for (let i = 0; i <= segs; i++) {
+    const u = i / segs;
+    const ang = opts.arcStart + (opts.arcEnd - opts.arcStart) * u;
+    const endFade = Math.sin(u * Math.PI); // taper smoothly at ends into ocean mist
+    const hPeak =
+      opts.maxHeight *
+      (0.32 + 0.68 * ridgeNoise(u * 5.8, opts.seed)) *
+      Math.pow(Math.max(0.01, endFade), 0.55);
+
+    const dirX = Math.cos(ang);
+    const dirZ = Math.sin(ang);
+
+    for (let r = 0; r < rows; r++) {
+      const v = r / (rows - 1); // 0 = near water foot, 0.52 = crest, 1 = back foot
+      const rad = opts.radius + (v - 0.5) * opts.depth;
+      const distFromCrest = Math.abs(v - 0.46) / 0.54;
+      // Slightly concave alpine slope + forested lower shoulders
+      let y = opts.baseY + hPeak * Math.pow(Math.max(0, 1 - distFromCrest), 1.48);
+      if (r === 0 || r === rows - 1) y = opts.baseY - 6;
+      else y += Math.sin(u * 23 + r * 1.9 + opts.seed) * 4.5 * endFade;
+
+      const k = (i * rows + r) * 3;
+      pos[k] = opts.centerX + dirX * rad;
+      pos[k + 1] = y;
+      pos[k + 2] = opts.centerZ + dirZ * rad;
+    }
+
+    if (i < segs) {
+      for (let r = 0; r < rows - 1; r++) {
+        const a0 = i * rows + r;
+        const a1 = a0 + 1;
+        const b0 = a0 + rows;
+        const b1 = b0 + 1;
+        idx.push(a0, b0, a1, a1, b0, b1);
+      }
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// Authentic corrugated W-beam Japanese coastal guardrail extruded along the road spline curve
+export function buildCorrugatedGuardrailGeometry(railPoints: THREE.Vector3[], tubularSegs = 240): THREE.BufferGeometry {
+  const curve = new THREE.CatmullRomCurve3(railPoints);
+  // W-beam cross-section profile (height ~0.34m, crisp corrugated waves catching sunlight)
+  const profile: Array<[number, number]> = [
+    [-0.04, 0.17],
+    [0.055, 0.11],
+    [-0.025, 0.0],
+    [0.055, -0.11],
+    [-0.04, -0.17],
+  ];
+  const cols = profile.length;
+  const pos = new Float32Array((tubularSegs + 1) * cols * 3);
+  const idx: number[] = [];
+
+  const pt = new THREE.Vector3();
+  const tan = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0);
+  const out = new THREE.Vector3();
+
+  for (let i = 0; i <= tubularSegs; i++) {
+    const t = i / tubularSegs;
+    curve.getPointAt(t, pt);
+    curve.getTangentAt(t, tan).normalize();
+    out.crossVectors(tan, up).normalize(); // faces inward/outward cleanly
+
+    for (let c = 0; c < cols; c++) {
+      const [ox, oy] = profile[c];
+      const k = (i * cols + c) * 3;
+      pos[k] = pt.x - out.x * ox; // outward wave faces the road for crisp specular highlight!
+      pos[k + 1] = pt.y + oy;
+      pos[k + 2] = pt.z - out.z * ox;
+    }
+
+    if (i < tubularSegs) {
+      for (let c = 0; c < cols - 1; c++) {
+        const a0 = i * cols + c;
+        const a1 = a0 + 1;
+        const b0 = a0 + cols;
+        const b1 = b0 + 1;
+        idx.push(a0, a1, b0, a1, b1, b0);
+      }
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+export { createBarrierTexture };

@@ -1,0 +1,6 @@
+{
+  "name": "Aoi Slope — Coastal Downhill Skate",
+  "description": "High-polish 3D anime downhill skateboarding browser game set on a sunlit rain-washed Japanese coastal road with real-time puddle reflections, rival racing, tricks, and procedural Web Audio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
