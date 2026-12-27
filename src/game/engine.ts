@@ -286,6 +286,7 @@ export class SkateGameEngine {
     up: false,
     slide: false,
   };
+  private touchSteer = 0;
 
   // Reusable zero-GC math scratch objects
   private _pos = new THREE.Vector3();
@@ -823,7 +824,7 @@ export class SkateGameEngine {
 
   private buildRoadAndTerrain(pal: (typeof TRACK_PALETTES)[TrackId]): void {
     const tr = this.track;
-    const segs = 280;
+    const segs = 360;
     const hw = tr.roadWidth * 0.5;
 
     // 1. Road Ribbon Geometry (hero wet asphalt + real-time puddle reflections)
@@ -1088,8 +1089,8 @@ export class SkateGameEngine {
       this.worldGroup.add(m);
     }
 
-    // 4. Grand Vermilion-Red Torii Gate Finish Line
-    const finS = tr.totalLength - 6;
+    // 4. Grand Vermilion-Red Torii Gate Finish Line (road continues scenically beyond finishS)
+    const finS = tr.finishS;
     tr.getFrameAtS(finS, this._pos, this._tan, this._right);
     const torii = createToriiGate(tr.roadWidth, pal);
     torii.position.copy(this._pos);
@@ -1124,8 +1125,8 @@ export class SkateGameEngine {
 
     // 1. Blue painted corrugated W-beam coastal metal guardrail on the right cliffside
     const railPts: THREE.Vector3[] = [];
-    for (let i = 0; i <= 200; i++) {
-      const s = (i / 200) * tr.totalLength;
+    for (let i = 0; i <= 260; i++) {
+      const s = (i / 260) * tr.totalLength;
       tr.getFrameAtS(s, this._pos, this._tan, this._right);
       railPts.push(
         new THREE.Vector3(
@@ -1141,7 +1142,7 @@ export class SkateGameEngine {
       metalness: 0.62,
       side: THREE.DoubleSide,
     });
-    const railGeo = buildCorrugatedGuardrailGeometry(railPts, 240);
+    const railGeo = buildCorrugatedGuardrailGeometry(railPts, 310);
     const cleanRail = new THREE.Mesh(railGeo, railMat);
     cleanRail.castShadow = !this.isSoftwareGl;
     cleanRail.receiveShadow = true;
@@ -1199,7 +1200,8 @@ export class SkateGameEngine {
 
     const polePositions: Array<{ px: number; py: number; pz: number; yaw: number; rx: number; rz: number; fx: number; fz: number }> = [];
     const poleSpacing = 48;
-    for (let s = 18; s < tr.totalLength - 35; s += poleSpacing) {
+    for (let s = 18; s < tr.totalLength - 20; s += poleSpacing) {
+      if (Math.abs(s - tr.finishS) < 12) continue;
       tr.getFrameAtS(s, this._pos, this._tan, this._right);
       const px = this._pos.x + this._right.x * (hw + 1.45);
       const py = this._pos.y;
@@ -1290,7 +1292,7 @@ export class SkateGameEngine {
     const delTips: THREE.Matrix4[] = [];
     for (let i = 0; i < delCount; i++) {
       const s = 14 + i * 26;
-      if (s > tr.totalLength - 22) continue;
+      if (s > tr.totalLength - 22 || Math.abs(s - tr.finishS) < 9) continue;
       tr.getFrameAtS(s, this._pos, this._tan, this._right);
       const yaw = Math.atan2(-this._tan.x, -this._tan.z);
       for (const side of [-1, 1]) {
@@ -1337,7 +1339,8 @@ export class SkateGameEngine {
     const signPoles: THREE.Matrix4[] = [];
     const chevRightMats: THREE.Matrix4[] = [];
     const chevLeftMats: THREE.Matrix4[] = [];
-    for (let s = 45; s < tr.totalLength - 65; s += 20) {
+    for (let s = 45; s < tr.totalLength - 45; s += 20) {
+      if (Math.abs(s - tr.finishS) < 12) continue;
       const curv = tr.getCurvatureAtS(s);
       if (Math.abs(curv) < 0.0052) continue;
       const turnRight = curv > 0;
@@ -1484,7 +1487,7 @@ export class SkateGameEngine {
       }
 
       // Sparse scenic coastal pines framing right bluff (keeping turquoise ocean bay wide open!)
-      if (stepIdx % 7 === 1 && s < tr.totalLength - 90) {
+      if (stepIdx % 7 === 1 && s < tr.totalLength - 60 && Math.abs(s - tr.finishS) > 16) {
         const latR = hw + 9.2 + rB * 4.2;
         addTreeInstance(
           (stepIdx + 2) % this.treeProtos.length,
@@ -1693,9 +1696,9 @@ export class SkateGameEngine {
 
   private spawnTraffic(): void {
     const kinds: VehicleKind[] = ['camperVan', 'sedan', 'coupe', 'suv', 'keiTruck'];
-    const total = this.track.totalLength;
+    const total = this.track.finishS;
     let idx = 0;
-    for (let s = 145; s < total - 90; s += 112) {
+    for (let s = 145; s < total - 84; s += 112) {
       const kind = kinds[idx % kinds.length];
       idx++;
       const built = createRetroVehicle(kind, this.maxAnisotropy);
@@ -1866,6 +1869,16 @@ export class SkateGameEngine {
     this.touchHeld[key] = active;
   }
 
+  public setTouchSteer(value: number): void {
+    this.touchSteer = THREE.MathUtils.clamp(value, -1, 1);
+  }
+
+  private getCombinedSteer(): number {
+    const keySteer = (this.held.right || this.touchHeld.right ? 1 : 0) - (this.held.left || this.touchHeld.left ? 1 : 0);
+    if (keySteer !== 0) return keySteer;
+    return this.touchSteer;
+  }
+
   public triggerJump(): void {
     this.audio.unlock();
     this.jumpBufferTimer = 0.14;
@@ -1923,7 +1936,7 @@ export class SkateGameEngine {
     // Keep contact shadow flush on road even during jump!
     this.playerRig.shadow.position.y = -this.playerY + 0.025;
 
-    const steerInput = (this.held.right || this.touchHeld.right ? 1 : 0) - (this.held.left || this.touchHeld.left ? 1 : 0);
+    const steerInput = this.getCombinedSteer();
     const tuckInput = this.held.up || this.touchHeld.up;
     updateSkaterPose(
       this.playerRig,
@@ -1970,7 +1983,7 @@ export class SkateGameEngine {
         airborne: false,
         airProgress: 0,
         trickType: 'none',
-        victory: this.rivalS >= tr.totalLength - 6,
+        victory: this.rivalS >= tr.finishS,
         heightAboveRoad: 0,
       },
       dt
@@ -2254,7 +2267,7 @@ export class SkateGameEngine {
     const slope = tr.getSlopeAtS(this.playerS);
     const curv = tr.getCurvatureAtS(this.playerS);
 
-    const steer = (this.held.right || this.touchHeld.right ? 1 : 0) - (this.held.left || this.touchHeld.left ? 1 : 0);
+    const steer = this.getCombinedSteer();
     const tuck = this.held.up || this.touchHeld.up;
     const wantSlide = this.held.slide || this.touchHeld.slide;
 
@@ -2407,11 +2420,11 @@ export class SkateGameEngine {
     for (const car of this.traffic) {
       // Advance cars smoothly around player's sightline so traffic stays lively
       car.s -= car.speed * dt;
-      if (car.s < this.playerS - 45 && car.s < tr.totalLength - 80) {
+      if (car.s < this.playerS - 45 && car.s < tr.finishS - 74) {
         car.s += 112 * this.traffic.length;
         car.closePassed = false;
         car.hit = false;
-        if (car.s > tr.totalLength - 85) car.s = -200; // hide behind start after end
+        if (car.s > tr.finishS - 79) car.s = -200; // hide behind start after finish line
       }
       if (car.s < 0) continue;
 
@@ -2442,7 +2455,7 @@ export class SkateGameEngine {
     const desiredRivalLat = Math.sin(this.rivalS * 0.015) * 1.65 + (Math.abs(tr.getCurvatureAtS(this.rivalS)) > 0.006 ? 0.8 : 0);
     this.rivalLat = THREE.MathUtils.damp(this.rivalLat, THREE.MathUtils.clamp(desiredRivalLat, -2.5, 2.6), 3.0, dt);
 
-    if (this.rivalFinishTime === null && this.rivalS >= tr.totalLength - 6) {
+    if (this.rivalFinishTime === null && this.rivalS >= tr.finishS) {
       this.rivalFinishTime = this.raceTime;
     }
 
@@ -2455,7 +2468,7 @@ export class SkateGameEngine {
     this.rivalWasAhead = rivalAheadNow;
 
     // Cross Torii Gate Finish Line!
-    if (this.playerS >= tr.totalLength - 6) {
+    if (this.playerS >= tr.finishS) {
       this.finishRace();
     }
   }
@@ -2531,8 +2544,8 @@ export class SkateGameEngine {
     if (this.phase === 'finished') {
       // Keep rolling gently under/past the Torii gate into a celebratory orbit showing the cheering skater & Ren behind!
       this.playerSpeed = THREE.MathUtils.damp(this.playerSpeed, 5.5, 1.4, dt);
-      this.playerS = Math.min(tr.totalLength + 24, this.playerS + this.playerSpeed * dt);
-      this.rivalS = Math.min(tr.totalLength + 12, this.rivalS + 7.2 * dt);
+      this.playerS = Math.min(Math.min(tr.totalLength - 40, tr.finishS + 32), this.playerS + this.playerSpeed * dt);
+      this.rivalS = Math.min(Math.min(tr.totalLength - 50, tr.finishS + 20), this.rivalS + 7.2 * dt);
       this.victoryOrbitAngle += dt * 0.42;
 
       tr.getFrameAtS(Math.min(this.playerS, tr.totalLength), this._pos, this._tan, this._right);
@@ -2560,7 +2573,7 @@ export class SkateGameEngine {
     // Dynamic high-speed downhill chase camera!
     const speedNorm = THREE.MathUtils.clamp(this.playerSpeed / 27.5, 0, 1.15);
     const curv = tr.getCurvatureAtS(this.playerS);
-    const steer = (this.held.right || this.touchHeld.right ? 1 : 0) - (this.held.left || this.touchHeld.left ? 1 : 0);
+    const steer = this.getCombinedSteer();
 
     const backDist = 4.65 + speedNorm * 0.95;
     const height = 1.98 + this.playerY * 0.35 + (this.sliding ? -0.18 : 0);
@@ -2735,7 +2748,7 @@ export class SkateGameEngine {
       combo: this.combo,
       comboTimer: this.comboTimer,
       rivalGapMeters: Math.round(this.rivalS - this.playerS),
-      progress: THREE.MathUtils.clamp(this.playerS / this.track.totalLength, 0, 1),
+      progress: THREE.MathUtils.clamp(this.playerS / this.track.finishS, 0, 1),
       playerMapPos: this.track.projectToMinimap(this.playerS),
       rivalMapPos: this.track.projectToMinimap(this.rivalS),
       speedLineIntensity,
@@ -2908,6 +2921,7 @@ export class SkateGameEngine {
     this.touchHeld.right = false;
     this.touchHeld.up = false;
     this.touchHeld.slide = false;
+    this.touchSteer = 0;
   };
 
   private onVisibilityChange = (): void => {

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Map as MapIcon, Pause, Play, Volume2, VolumeX } from 'lucide-react';
+import { Map as MapIcon, Maximize2, Minimize2, Pause, Play, Volume2, VolumeX } from 'lucide-react';
 import { SkateGameEngine } from './game/engine';
 import {
   TRACK_PALETTES,
@@ -268,12 +268,234 @@ function LoadingOverlay({
   );
 }
 
+interface WebkitDocument extends Document {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+}
+interface WebkitElement extends HTMLElement {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+}
+
+function getFullscreenElement(): Element | null {
+  const d = document as WebkitDocument;
+  return d.fullscreenElement ?? d.webkitFullscreenElement ?? null;
+}
+
+function canToggleFullscreen(): boolean {
+  if (typeof document === 'undefined') return false;
+  const el = document.documentElement as WebkitElement;
+  return Boolean(el.requestFullscreen || el.webkitRequestFullscreen);
+}
+
+function TouchGestureLayer({
+  engineRef,
+}: {
+  engineRef: React.MutableRefObject<SkateGameEngine | null>;
+}) {
+  const ringRef = useRef<HTMLDivElement | null>(null);
+  const knobRef = useRef<HTMLDivElement | null>(null);
+  const stateRef = useRef({
+    pointerId: -1,
+    anchorX: 0,
+    anchorY: 0,
+    downTime: 0,
+    maxUp: 0,
+    jumpFired: false,
+    sliding: false,
+  });
+
+  useEffect(() => {
+    const engineRefCurrent = engineRef;
+    return () => {
+      engineRefCurrent.current?.setTouchSteer(0);
+      engineRefCurrent.current?.setTouchInput('slide', false);
+    };
+  }, [engineRef]);
+
+  const hidePuck = () => {
+    if (ringRef.current) ringRef.current.style.opacity = '0';
+    if (knobRef.current) {
+      knobRef.current.style.opacity = '0';
+      knobRef.current.style.backgroundColor = 'rgba(255,255,255,0.92)';
+    }
+  };
+
+  const resetTouch = () => {
+    const s = stateRef.current;
+    s.pointerId = -1;
+    s.jumpFired = false;
+    s.sliding = false;
+    s.maxUp = 0;
+    engineRef.current?.setTouchSteer(0);
+    engineRef.current?.setTouchInput('slide', false);
+    hidePuck();
+  };
+
+  const updatePuck = (cx: number, cy: number, ax: number, ay: number, sliding: boolean, jumped: boolean) => {
+    const maxR = 46;
+    const rawDx = cx - ax;
+    const rawDy = cy - ay;
+    const dist = Math.hypot(rawDx, rawDy);
+    const scale = dist > maxR ? maxR / dist : 1;
+    const kx = ax + rawDx * scale;
+    const ky = ay + rawDy * scale;
+
+    if (ringRef.current) {
+      ringRef.current.style.opacity = '1';
+      ringRef.current.style.transform = `translate3d(${ax - 44}px, ${ay - 44}px, 0)`;
+    }
+    if (knobRef.current) {
+      knobRef.current.style.opacity = '1';
+      knobRef.current.style.transform = `translate3d(${kx - 18}px, ${ky - 18}px, 0)`;
+      knobRef.current.style.backgroundColor = jumped
+        ? '#ffe047'
+        : sliding
+        ? '#7ce0ff'
+        : 'rgba(255,255,255,0.92)';
+    }
+  };
+
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return;
+    const s = stateRef.current;
+    if (s.pointerId !== -1) return;
+    s.pointerId = e.pointerId;
+    s.anchorX = e.clientX;
+    s.anchorY = e.clientY;
+    s.downTime = performance.now();
+    s.maxUp = 0;
+    s.jumpFired = false;
+    s.sliding = false;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore pointer capture restrictions
+    }
+    updatePuck(e.clientX, e.clientY, s.anchorX, s.anchorY, false, false);
+  };
+
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const s = stateRef.current;
+    if (e.pointerId !== s.pointerId) return;
+    const engine = engineRef.current;
+    if (!engine) return;
+
+    const maxDragX = 54;
+    const deadX = 6;
+    let dx = e.clientX - s.anchorX;
+    const dy = e.clientY - s.anchorY;
+
+    // Gentle adaptive anchor follow so reversing left <-> right on long curves feels instant
+    if (Math.abs(dx) > maxDragX + 18) {
+      s.anchorX = e.clientX - Math.sign(dx) * (maxDragX + 18);
+      dx = e.clientX - s.anchorX;
+    }
+
+    // Smooth proportional analog carving (-1..+1)
+    const absDx = Math.abs(dx);
+    const norm = absDx <= deadX ? 0 : Math.min(1, (absDx - deadX) / (maxDragX - deadX));
+    const steer = Math.sign(dx) * Math.pow(norm, 1.12);
+    engine.setTouchSteer(steer);
+
+    // Swipe/drag UP -> Jump (upar uthayega toh skateboard upar!)
+    if (dy < s.maxUp) s.maxUp = dy;
+    let jumpedNow = false;
+    if (dy < -30 && !s.jumpFired) {
+      engine.triggerJump();
+      s.jumpFired = true;
+      jumpedNow = true;
+    } else if (dy > -10 && s.jumpFired) {
+      s.jumpFired = false;
+    }
+
+    // Drag/hold DOWN -> Slide (niche krega toh ghisayega!)
+    if (dy > 26 && !s.sliding) {
+      s.sliding = true;
+      engine.setTouchInput('slide', true);
+    } else if (dy < 14 && s.sliding) {
+      s.sliding = false;
+      engine.setTouchInput('slide', false);
+    }
+
+    updatePuck(e.clientX, e.clientY, s.anchorX, s.anchorY, s.sliding, jumpedNow || (s.jumpFired && dy < -24));
+  };
+
+  const onPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const s = stateRef.current;
+    if (e.pointerId !== s.pointerId) return;
+    // Snappy flick-up jump support for quick thumb swipes
+    if (!s.jumpFired && s.maxUp < -22 && performance.now() - s.downTime < 220) {
+      engineRef.current?.triggerJump();
+    }
+    resetTouch();
+  };
+
+  return (
+    <div
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerEnd}
+      onPointerCancel={onPointerEnd}
+      onLostPointerCapture={resetTouch}
+      className="pointer-events-auto absolute inset-0 z-10 select-none"
+      style={{ touchAction: 'none' }}
+      aria-label="Touch steering area"
+    >
+      {/* Zero-rerender translucent floating thumb anchor ring */}
+      <div
+        ref={ringRef}
+        className="pointer-events-none fixed left-0 top-0 w-[88px] h-[88px] rounded-full border border-white/40 bg-[rgba(12,26,56,0.22)] transition-opacity duration-100"
+        style={{ opacity: 0, willChange: 'transform, opacity' }}
+      />
+      {/* Zero-rerender floating inner thumb puck */}
+      <div
+        ref={knobRef}
+        className="pointer-events-none fixed left-0 top-0 w-[36px] h-[36px] rounded-full shadow-[0_2px_10px_rgba(8,18,40,0.45)] transition-[opacity,background-color] duration-100"
+        style={{
+          opacity: 0,
+          backgroundColor: 'rgba(255,255,255,0.92)',
+          willChange: 'transform, opacity',
+        }}
+      />
+    </div>
+  );
+}
+
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<SkateGameEngine | null>(null);
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [mapPoints, setMapPoints] = useState<MinimapPoint[]>([]);
   const [showRoadPicker, setShowRoadPicker] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const fullscreenSupported = useMemo(() => canToggleFullscreen(), []);
+
+  useEffect(() => {
+    const syncFs = () => setIsFullscreen(Boolean(getFullscreenElement()));
+    syncFs();
+    document.addEventListener('fullscreenchange', syncFs);
+    document.addEventListener('webkitfullscreenchange', syncFs);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFs);
+      document.removeEventListener('webkitfullscreenchange', syncFs);
+    };
+  }, []);
+
+  const toggleFullscreen = async () => {
+    try {
+      const d = document as WebkitDocument;
+      const el = document.documentElement as WebkitElement;
+      if (getFullscreenElement()) {
+        if (d.exitFullscreen) await d.exitFullscreen();
+        else if (d.webkitExitFullscreen) await d.webkitExitFullscreen();
+      } else {
+        if (el.requestFullscreen) await el.requestFullscreen();
+        else if (el.webkitRequestFullscreen) await el.webkitRequestFullscreen();
+      }
+    } catch {
+      // Gracefully ignore fullscreen blocks inside restricted iframes/browsers
+    }
+  };
 
   // Real 1% -> 100% async loading screen state
   const [loadPct, setLoadPct] = useState(1);
@@ -468,6 +690,16 @@ export default function App() {
               >
                 {hud.muted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
               </button>
+              {fullscreenSupported && (
+                <button
+                  onClick={toggleFullscreen}
+                  aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                  title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+                  className="cursor-pointer inline-flex items-center justify-center w-11 h-11 rounded-lg bg-[rgba(14,28,58,0.52)] hover:bg-[rgba(14,28,58,0.74)] text-white border border-white/25 transition-colors"
+                >
+                  {isFullscreen ? <Minimize2 className="w-5 h-5" /> : <Maximize2 className="w-5 h-5" />}
+                </button>
+              )}
             </div>
 
             {/* Expandable Track Selector */}
@@ -503,13 +735,20 @@ export default function App() {
             )}
           </div>
 
-          {/* Flat control hint line bottom-left */}
+          {/* Flat control hint line bottom-left (keyboard on desktop, swipe on touch phones) */}
           <div className="text-white/95 text-xs font-semibold tracking-wide hud-shadow flex flex-wrap items-center gap-3">
-            <span className="inline-flex items-center gap-1"><KeyCap>←</KeyCap><KeyCap>→</KeyCap> steer</span>
-            <span className="inline-flex items-center gap-1"><KeyCap>W</KeyCap> speed up</span>
-            <span className="inline-flex items-center gap-1"><KeyCap>Space</KeyCap> slide in corners</span>
-            <span className="inline-flex items-center gap-1"><KeyCap>J</KeyCap> jump</span>
-            <span className="inline-flex items-center gap-1 opacity-80">Enter / Space to start</span>
+            <span className="hidden [@media(hover:hover)]:inline-flex items-center gap-1"><KeyCap>←</KeyCap><KeyCap>→</KeyCap> steer</span>
+            <span className="hidden [@media(hover:hover)]:inline-flex items-center gap-1"><KeyCap>W</KeyCap> speed up</span>
+            <span className="hidden [@media(hover:hover)]:inline-flex items-center gap-1"><KeyCap>Space</KeyCap> slide in corners</span>
+            <span className="hidden [@media(hover:hover)]:inline-flex items-center gap-1"><KeyCap>J</KeyCap> jump</span>
+            <span className="inline-flex [@media(hover:hover)]:hidden items-center gap-2">
+              <span>← → smooth steer</span>
+              <span>·</span>
+              <span>↑ jump</span>
+              <span>·</span>
+              <span>↓ slide</span>
+            </span>
+            <span className="hidden [@media(hover:hover)]:inline-flex items-center gap-1 opacity-80">Enter / Space to start</span>
           </div>
         </div>
       )}
@@ -543,9 +782,19 @@ export default function App() {
               <span className="inline-flex items-center gap-1"><KeyCap>J</KeyCap> jump</span>
             </div>
 
-            {/* Top-right: Audio, Pause button & crisp white spline minimap */}
-            <div className="flex items-start gap-2.5">
+            {/* Top-right: Audio, Fullscreen, Pause button & crisp white spline minimap */}
+            <div className="relative z-20 flex items-start gap-2.5">
               <div className="pointer-events-auto flex items-center gap-1.5 mt-0.5">
+                {fullscreenSupported && (
+                  <button
+                    onClick={toggleFullscreen}
+                    aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                    title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+                    className="cursor-pointer w-8 h-8 rounded-md bg-[rgba(12,26,52,0.46)] hover:bg-[rgba(12,26,52,0.72)] border border-white/20 text-white flex items-center justify-center transition-colors"
+                  >
+                    {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                  </button>
+                )}
                 <button
                   onClick={() => engineRef.current?.toggleMute()}
                   aria-label={hud.muted ? 'Unmute audio' : 'Mute audio'}
@@ -627,46 +876,19 @@ export default function App() {
             </div>
           </div>
 
-          {/* Touch Controls (shown only on small mobile screens) */}
-          <div className="pointer-events-auto sm:hidden absolute bottom-20 left-3 right-3 flex justify-between items-end opacity-80">
-            <div className="flex gap-2">
-              <button
-                onPointerDown={() => engineRef.current?.setTouchInput('left', true)}
-                onPointerUp={() => engineRef.current?.setTouchInput('left', false)}
-                onPointerCancel={() => engineRef.current?.setTouchInput('left', false)}
-                onPointerLeave={() => engineRef.current?.setTouchInput('left', false)}
-                className="w-12 h-12 rounded-full bg-[rgba(12,24,48,0.6)] border border-white/30 text-white font-bold text-lg"
-              >
-                ←
-              </button>
-              <button
-                onPointerDown={() => engineRef.current?.setTouchInput('right', true)}
-                onPointerUp={() => engineRef.current?.setTouchInput('right', false)}
-                onPointerCancel={() => engineRef.current?.setTouchInput('right', false)}
-                onPointerLeave={() => engineRef.current?.setTouchInput('right', false)}
-                className="w-12 h-12 rounded-full bg-[rgba(12,24,48,0.6)] border border-white/30 text-white font-bold text-lg"
-              >
-                →
-              </button>
-            </div>
-            <div className="flex gap-2">
-              <button
-                onPointerDown={() => engineRef.current?.setTouchInput('slide', true)}
-                onPointerUp={() => engineRef.current?.setTouchInput('slide', false)}
-                onPointerCancel={() => engineRef.current?.setTouchInput('slide', false)}
-                onPointerLeave={() => engineRef.current?.setTouchInput('slide', false)}
-                className="px-3.5 h-12 rounded-full bg-[rgba(12,24,48,0.6)] border border-white/30 text-white font-bold text-xs"
-              >
-                SLIDE
-              </button>
-              <button
-                onPointerDown={() => engineRef.current?.triggerJump()}
-                className="px-3.5 h-12 rounded-full bg-[#ffd43b] text-[#142038] font-black text-xs"
-              >
-                JUMP
-              </button>
-            </div>
-          </div>
+          {/* Full-screen smooth touch gesture navigation (touch up = jump, down = slide, left/right = smooth steer) */}
+          {hud.phase === 'playing' && (
+            <>
+              <TouchGestureLayer engineRef={engineRef} />
+              <div className="pointer-events-none hidden [@media(hover:none)_and_(pointer:coarse)]:flex items-center gap-2.5 absolute bottom-4 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-[rgba(12,24,48,0.42)] border border-white/20 text-white/95 text-[11px] font-semibold whitespace-nowrap hud-shadow">
+                <span>← → Steer</span>
+                <span className="opacity-50">·</span>
+                <span>↑ Jump</span>
+                <span className="opacity-50">·</span>
+                <span>↓ Slide</span>
+              </div>
+            </>
+          )}
         </div>
       )}
 

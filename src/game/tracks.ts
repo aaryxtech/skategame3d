@@ -35,6 +35,7 @@ export interface TrackData {
   id: TrackId;
   roadWidth: number;
   totalLength: number;
+  finishS: number;
   curve: THREE.CatmullRomCurve3;
   samples: RoadSample[];
   sampleCount: number;
@@ -88,6 +89,7 @@ export function buildTrack(id: TrackId): TrackData {
   const roadWidth = 10.8;
   const controlPoints: THREE.Vector3[] = [];
   const segments = 38;
+  const extraSegments = 11; // ~440m of scenic highway extending beyond the Torii finish line
   const stepZ = 40;
 
   let curX = 0;
@@ -136,9 +138,26 @@ export function buildTrack(id: TrackId): TrackData {
     curY = Math.max(8.5, curY - Math.max(0.75, drop));
   }
 
+  // Record exact original finish control point before appending post-finish road continuation
+  const raceEndPt = controlPoints[segments].clone();
+
+  // Scenic coastal highway continuing far beyond the Torii finish line (game still ends at finishS)
+  for (let j = 1; j <= extraSegments; j++) {
+    const extU = j / extraSegments;
+    const extTurn =
+      id === 'coastal'
+        ? Math.sin(extU * Math.PI * 1.35) * 0.055
+        : -Math.sin(extU * Math.PI * 1.25) * 0.065;
+    heading = THREE.MathUtils.clamp(heading + extTurn, -0.45, 0.45);
+    curX += Math.sin(heading) * stepZ;
+    curZ -= Math.cos(heading) * stepZ;
+    curY = Math.max(8.0, curY - 0.15);
+    controlPoints.push(new THREE.Vector3(curX, curY, curZ));
+  }
+
   const curve = new THREE.CatmullRomCurve3(controlPoints, false, 'centripetal', 0.5);
   const totalLength = curve.getLength();
-  const sampleCount = 720;
+  const sampleCount = 928;
   const samples: RoadSample[] = [];
   const worldUp = new THREE.Vector3(0, 1, 0);
 
@@ -164,6 +183,18 @@ export function buildTrack(id: TrackId): TrackData {
     });
   }
 
+  // Locate exact arc-length finishS corresponding to the original Torii finish line (6m before original end)
+  let bestIdx = 0;
+  let bestDistSq = Infinity;
+  for (let i = 0; i <= sampleCount; i++) {
+    const dSq = samples[i].pos.distanceToSquared(raceEndPt);
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestIdx = i;
+    }
+  }
+  const finishS = Math.max(100, samples[bestIdx].s - 6);
+
   // Compute signed curvature across a wider window for smooth camera roll & chevron signs
   const win = 5;
   for (let i = 0; i <= sampleCount; i++) {
@@ -179,7 +210,7 @@ export function buildTrack(id: TrackId): TrackData {
   // Bake non-circular domain-warped longitudinal rain-sheet puddle mask (128x1024)
   // Stretched ~5.5x longer along road V than across road U; synced identically with gameplay splash physics!
   const puddleTexWidth = 128;   // lateral U
-  const puddleTexHeight = 1024; // longitudinal V
+  const puddleTexHeight = 1280; // longitudinal V (scaled for extended post-finish road)
   const puddleMaskData = new Uint8Array(puddleTexWidth * puddleTexHeight * 4);
 
   const seed = id === 'coastal' ? 1.3 : 19.7;
@@ -223,7 +254,7 @@ export function buildTrack(id: TrackId): TrackData {
 
       // Ensure a dramatic glassy rain-sheet near the start line & finish approach (still 100% organic!)
       const startBoost = (1.0 - THREE.MathUtils.smoothstep(s, 45, 95)) * 0.22;
-      const endBoost = THREE.MathUtils.smoothstep(s, totalLength - 140, totalLength - 80) * 0.20;
+      const endBoost = THREE.MathUtils.smoothstep(s, finishS - 134, finishS - 74) * 0.20;
       wetness += startBoost + endBoost;
 
       // Keep puddle sheets neatly inside the white shoulder curbs
@@ -277,7 +308,7 @@ export function buildTrack(id: TrackId): TrackData {
         ];
 
   for (const [s, lat, count] of coneSpots) {
-    if (s < totalLength - 110) {
+    if (s < finishS - 104) {
       hazards.push({
         id: hId++,
         s,
@@ -313,7 +344,7 @@ export function buildTrack(id: TrackId): TrackData {
         ];
 
   for (const [s, lat] of barrierSpots) {
-    if (s < totalLength - 115) {
+    if (s < finishS - 109) {
       hazards.push({
         id: hId++,
         s,
@@ -340,7 +371,9 @@ export function buildTrack(id: TrackId): TrackData {
   let minZ = Infinity;
   let maxZ = -Infinity;
   for (let i = 0; i <= 120; i++) {
-    const sp = samples[Math.floor((i / 120) * sampleCount)];
+    const s = (i / 120) * finishS;
+    const fIdx = (s / totalLength) * sampleCount;
+    const sp = samples[Math.min(sampleCount, Math.floor(fIdx))];
     rawPts.push({ x: sp.pos.x, z: sp.pos.z });
     minX = Math.min(minX, sp.pos.x);
     maxX = Math.max(maxX, sp.pos.x);
@@ -417,6 +450,7 @@ export function buildTrack(id: TrackId): TrackData {
     id,
     roadWidth,
     totalLength,
+    finishS,
     curve,
     samples,
     sampleCount,
