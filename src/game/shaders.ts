@@ -1974,6 +1974,15 @@ export function createToriiPlaqueTexture(): THREE.CanvasTexture {
 // AAA ANIME CHARACTER & SKATEBOARD SHADERS + HIGH-RES PROCEDURAL TEXTURES
 // =============================================================================
 
+export type ClothWindMode = 'none' | 'torsoHem' | 'sleeve' | 'shortsHem' | 'hair';
+
+export interface SharedCharWindUniforms {
+  uTime: { value: number };
+  uSpeedNorm: { value: number };
+  uTurnVel: { value: number };
+  uJumpVel: { value: number };
+}
+
 export interface AnimeCharMaterialOptions {
   baseColor: string | number;
   shadowColor: string | number;
@@ -1981,19 +1990,120 @@ export interface AnimeCharMaterialOptions {
   rimColor?: string | number;
   rimStrength?: number;
   rimPower?: number;
+  sheenColor?: string | number;
+  sheenStrength?: number;
   sunDir: [number, number, number];
   sunColor?: string | number;
   map?: THREE.Texture | null;
   hairShine?: boolean;
   hairShineColor?: string | number;
-  gloss?: number; // 0 = matte cloth, 0.35 = sneakers/windbreaker, 0.85 = lacquered deck
-  billow?: number; // subtle speed-reactive vertex cloth flutter
+  gloss?: number; // 0 = matte cotton, 0.25 = windbreaker/sneakers, 0.85 = lacquered deck
+  windMode?: ClothWindMode;
+  windStrength?: number;
+  sharedUniforms?: SharedCharWindUniforms;
   side?: THREE.Side;
 }
 
-// Clean, strictly NaN-safe 2-step soft anime toon shader with crisp sky-blue rim highlight
-// Supports clipping planes cleanly for razor-sharp wet-road planar mirror reflections!
+const WIND_MODE_ID: Record<ClothWindMode, number> = {
+  none: 0,
+  torsoHem: 1,
+  sleeve: 2,
+  shortsHem: 3,
+  hair: 4,
+};
+
+// Shared NaN-safe GLSL wind displacement snippet (identical on main cloth & outline hull so outlines NEVER detach!)
+const CHAR_WIND_GLSL = `
+  void applyCharWind(
+    in int mode,
+    in float strength,
+    in float t,
+    in float speedNorm,
+    in float turnVel,
+    in float jumpVel,
+    in vec2 uvCoord,
+    in vec3 localN,
+    inout vec3 pos,
+    out float outWave,
+    out float outSlope,
+    out float outWeight
+  ) {
+    outWave = 0.0;
+    outSlope = 0.0;
+    outWeight = 0.0;
+    if (mode == 0 || strength <= 0.001) return;
+
+    float sp = clamp(speedNorm, 0.0, 1.35);
+    float wind = 0.14 + sp * 0.86;
+    float tipW = clamp(1.0 - uvCoord.y, 0.0, 1.0);
+    float safeTip = max(tipW, 0.0001);
+    float pinMask = smoothstep(0.0, 0.02, tipW);
+
+    if (mode == 1) {
+      // Oversized hoodie lower hem & windbreaker tail: 0.0 pinned chest/shoulders -> 1.0 loose bottom hem
+      float hemW = pow(safeTip, 1.65) * pinMask;
+      float backMask = smoothstep(-0.08, 0.10, pos.z) * 0.72 + 0.28;
+      float w1 = sin(pos.x * 12.0 + t * (11.5 + sp * 7.5) + pos.z * 7.5);
+      float w2 = sin(pos.x * 23.0 - t * (15.5 + sp * 9.5) + uvCoord.y * 10.0) * 0.45;
+      float dWave = cos(pos.x * 12.0 + t * (11.5 + sp * 7.5) + pos.z * 7.5)
+                  + cos(pos.x * 23.0 - t * (15.5 + sp * 9.5) + uvCoord.y * 10.0) * 0.70;
+      float wave = w1 + w2;
+
+      float billow = hemW * wind * backMask * strength;
+      pos.z += billow * (0.044 + wave * 0.017);
+      pos.y += billow * (0.018 + wave * 0.007) - clamp(jumpVel, -1.0, 1.0) * hemW * 0.026 * strength;
+      pos.x += -clamp(turnVel, -1.0, 1.0) * hemW * (0.024 + sp * 0.022) * strength + wave * 0.006 * hemW * wind * strength;
+
+      outWave = wave;
+      outSlope = dWave * wind;
+      outWeight = hemW;
+    } else if (mode == 2) {
+      // Baggy hoodie / windbreaker sleeve: pinned at shoulder & cuff, fast flutter along loose underside!
+      float v = clamp(uvCoord.y, 0.0, 1.0);
+      float midMask = sin(v * 3.14159265);
+      float underMask = smoothstep(0.08, -0.06, localN.y) * 0.65 + 0.35;
+      float flutterW = midMask * midMask * underMask;
+      float f1 = sin(pos.y * 28.0 + t * (18.0 + sp * 13.0) + pos.x * 9.0);
+      float f2 = sin(pos.y * 44.0 - t * (23.0 + sp * 14.0)) * 0.35;
+      float wave = f1 + f2;
+
+      pos.z += flutterW * (0.009 + wave * 0.0065) * wind * strength;
+      pos.y += flutterW * wave * 0.0038 * wind * strength;
+      pos.x += flutterW * (-clamp(turnVel, -1.0, 1.0) * 0.008) * strength;
+
+      outWave = wave;
+      outSlope = cos(pos.y * 28.0 + t * (18.0 + sp * 13.0) + pos.x * 9.0) * wind;
+      outWeight = flutterW;
+    } else if (mode == 3) {
+      // Flared athletic shorts hem: subtle wind trail & turn lag (clearance prevents thigh clipping!)
+      float hemW = pow(safeTip, 2.3) * pinMask;
+      float wave = sin(pos.x * 16.0 + t * (12.0 + sp * 8.0));
+      pos.z += hemW * (0.011 + wave * 0.0045) * wind * strength;
+      pos.x += -clamp(turnVel, -1.0, 1.0) * hemW * 0.010 * strength;
+      outWave = wave;
+      outSlope = cos(pos.x * 16.0 + t * (12.0 + sp * 8.0)) * wind;
+      outWeight = hemW * 0.6;
+    } else if (mode == 4) {
+      // Silky hair strands: 0.0 at skull root -> 1.0 at tapered ribbon tips
+      float hw = pow(safeTip, 1.45) * pinMask;
+      float w1 = sin(t * (12.5 + sp * 8.5) + pos.x * 18.0 + uvCoord.y * 7.5);
+      float w2 = sin(t * (19.0 + sp * 11.0) - pos.z * 16.0) * 0.35;
+      float wave = w1 + w2;
+      pos.z += hw * (0.022 + wave * 0.011) * wind * strength;
+      pos.y += hw * (-clamp(jumpVel, -1.0, 1.0) * 0.024 + wave * 0.004) * strength;
+      pos.x += hw * (-clamp(turnVel, -1.0, 1.0) * 0.018 + wave * 0.007) * strength;
+      outWave = wave;
+      outSlope = cos(t * (12.5 + sp * 8.5) + pos.x * 18.0 + uvCoord.y * 7.5) * wind;
+      outWeight = hw;
+    }
+  }
+`;
+
+// Clean, strictly NaN-safe 2-step soft anime film shader with real-time cloth/hair physics,
+// velvet fabric edge sheen, dynamic fold normal shading & crisp wet-road mirror clipping!
 export function createAnimeCharMaterial(opts: AnimeCharMaterialOptions): THREE.ShaderMaterial {
+  const windMode = opts.windMode ?? 'none';
+  const shared = opts.sharedUniforms;
   return new THREE.ShaderMaterial({
     clipping: true,
     fog: false,
@@ -2004,31 +2114,72 @@ export function createAnimeCharMaterial(opts: AnimeCharMaterialOptions): THREE.S
       uTerminatorColor: {
         value: new THREE.Color(opts.terminatorColor ?? opts.shadowColor),
       },
-      uRimColor: { value: new THREE.Color(opts.rimColor ?? '#bfe8ff') },
-      uRimStrength: { value: opts.rimStrength ?? 0.52 },
-      uRimPower: { value: opts.rimPower ?? 3.0 },
+      uRimColor: { value: new THREE.Color(opts.rimColor ?? '#cbe9ff') },
+      uRimStrength: { value: opts.rimStrength ?? 0.50 },
+      uRimPower: { value: opts.rimPower ?? 2.9 },
+      uSheenColor: { value: new THREE.Color(opts.sheenColor ?? '#cde8ff') },
+      uSheenStrength: { value: opts.sheenStrength ?? 0.0 },
       uSunDir: { value: new THREE.Vector3(...opts.sunDir).normalize() },
       uSunColor: { value: new THREE.Color(opts.sunColor ?? '#fff8e6') },
       uHasMap: { value: opts.map ? 1.0 : 0.0 },
       uMap: { value: opts.map ?? null },
       uHairShine: { value: opts.hairShine ? 1.0 : 0.0 },
-      uHairShineColor: { value: new THREE.Color(opts.hairShineColor ?? '#ffd8b0') },
+      uHairShineColor: { value: new THREE.Color(opts.hairShineColor ?? '#ffdcb8') },
       uGloss: { value: opts.gloss ?? 0.0 },
-      uBillow: { value: 0.0 },
-      uTime: { value: 0.0 },
-      uSpeedNorm: { value: 0.4 },
+      uWindMode: { value: WIND_MODE_ID[windMode] },
+      uWindStrength: { value: opts.windStrength ?? 1.0 },
+      uTime: shared ? shared.uTime : { value: 0.0 },
+      uSpeedNorm: shared ? shared.uSpeedNorm : { value: 0.4 },
+      uTurnVel: shared ? shared.uTurnVel : { value: 0.0 },
+      uJumpVel: shared ? shared.uJumpVel : { value: 0.0 },
     },
     vertexShader: `
       #include <clipping_planes_pars_vertex>
+      uniform int uWindMode;
+      uniform float uWindStrength;
+      uniform float uTime;
+      uniform float uSpeedNorm;
+      uniform float uTurnVel;
+      uniform float uJumpVel;
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
       varying vec2 vUv;
+      varying float vClothWave;
+      varying float vClothSlope;
+      varying float vHemWeight;
+      ${CHAR_WIND_GLSL}
       void main() {
         vUv = uv;
-        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vec3 displaced = position;
+        float wVal = 0.0;
+        float wSlope = 0.0;
+        float wWeight = 0.0;
+        applyCharWind(
+          uWindMode,
+          uWindStrength,
+          uTime,
+          uSpeedNorm,
+          uTurnVel,
+          uJumpVel,
+          uv,
+          normal,
+          displaced,
+          wVal,
+          wSlope,
+          wWeight
+        );
+        vClothWave = wVal;
+        vClothSlope = wSlope;
+        vHemWeight = wWeight;
+
+        vec4 mvPosition = modelViewMatrix * vec4(displaced, 1.0);
+        vec4 wp = modelMatrix * vec4(displaced, 1.0);
         vWorldPos = wp.xyz;
-        vec3 wn = mat3(modelMatrix) * normal;
+        vec3 localN = normal;
+        if (wWeight > 0.001 && uWindMode != 4) {
+          localN = normalize(localN + vec3(wSlope * 0.22 * wWeight, wVal * 0.10 * wWeight, 0.0) + vec3(0.0, 1e-6, 0.0));
+        }
+        vec3 wn = mat3(modelMatrix) * localN;
         vWorldNormal = normalize(wn + vec3(0.0, 1e-6, 0.0));
         gl_Position = projectionMatrix * mvPosition;
         #include <clipping_planes_vertex>
@@ -2042,6 +2193,8 @@ export function createAnimeCharMaterial(opts: AnimeCharMaterialOptions): THREE.S
       uniform vec3 uRimColor;
       uniform float uRimStrength;
       uniform float uRimPower;
+      uniform vec3 uSheenColor;
+      uniform float uSheenStrength;
       uniform vec3 uSunDir;
       uniform vec3 uSunColor;
       uniform float uHasMap;
@@ -2052,6 +2205,9 @@ export function createAnimeCharMaterial(opts: AnimeCharMaterialOptions): THREE.S
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
       varying vec2 vUv;
+      varying float vClothWave;
+      varying float vClothSlope;
+      varying float vHemWeight;
 
       void main() {
         #include <clipping_planes_fragment>
@@ -2065,49 +2221,68 @@ export function createAnimeCharMaterial(opts: AnimeCharMaterialOptions): THREE.S
           albedo *= tex.rgb;
         }
 
-        // Clean 2-step soft anime toon shading (warm key + cool-tinted shadow + warm terminator band)
-        float ndl = clamp(dot(N, L), -1.0, 1.0);
-        float litMask = smoothstep(-0.08, 0.16, ndl);
-        float tDiff = abs(ndl - 0.03) / 0.16;
+        // Dynamic moving anime fold AO/highlight modulation as cloth billows in the wind
+        float foldShade = clamp(vClothWave * 0.11 * vHemWeight, -0.14, 0.14);
+        float ndl = clamp(dot(N, L) + foldShade * 1.45, -1.0, 1.0);
+        float litMask = smoothstep(-0.08, 0.18, ndl);
+        float tDiff = abs(ndl - 0.035) / 0.17;
         float termMask = exp(-(tDiff * tDiff));
 
-        // Gentle sky bounce keeps shadow zones lively and never muddy grey/black
+        // Gentle sky bounce keeps shadow zones lively warm/pastel (ZERO grey/black mud!)
         float skyUp = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
-        vec3 shadeCol = albedo * mix(uShadowColor * 0.94, uShadowColor * 1.12, skyUp);
-        vec3 litCol = albedo * mix(vec3(1.0), uSunColor, 0.24) * (1.03 + max(ndl, 0.0) * 0.08);
+        vec3 shadeCol = albedo * mix(uShadowColor * 0.94, uShadowColor * 1.14, skyUp);
+        vec3 litCol = albedo * mix(vec3(1.0), uSunColor, 0.24) * (1.04 + max(ndl, 0.0) * 0.09);
 
         vec3 col = mix(shadeCol, litCol, litMask);
-        col = mix(col, albedo * uTerminatorColor * 1.06, termMask * 0.28);
+        col = mix(col, albedo * uTerminatorColor * 1.08, termMask * 0.32);
 
-        // Crisp NaN-safe specular / clearcoat highlight for lacquered deck, windbreaker, shoes
+        // Moving sunlit wrinkle highlight riding the traveling fabric wave crests!
+        if (vHemWeight > 0.01) {
+          float crest = smoothstep(0.18, 0.95, vClothSlope) * vHemWeight;
+          col += uSunColor * crest * 0.065 * (0.35 + 0.65 * litMask);
+        }
+
+        // Crisp NaN-safe specular / clearcoat highlight for windbreaker, sneakers, lacquered deck
         if (uGloss > 0.01) {
           vec3 H = normalize((L + V) + vec3(0.0, 1e-6, 0.0));
           float ndh = max(dot(N, H), 0.0001);
-          float tightSpec = smoothstep(0.92 - uGloss * 0.08, 0.975, ndh) * uGloss * 0.48;
-          float broadSpec = pow(ndh, mix(18.0, 56.0, uGloss)) * uGloss * 0.26;
+          float tightSpec = smoothstep(0.92 - uGloss * 0.08, 0.975, ndh) * uGloss * 0.44;
+          float broadSpec = pow(ndh, mix(18.0, 56.0, uGloss)) * uGloss * 0.24;
           col += uSunColor * (tightSpec + broadSpec);
         }
 
-        // Stable UV-aligned silky anime hair shine band ("angel ring")
+        // Silky gliding anisotropic anime hair halo ("angel ring") shifting dynamically with camera/light!
         if (uHairShine > 0.5) {
           vec3 Hh = normalize((L + V) + vec3(0.0, 1e-6, 0.0));
-          float bandCoord = abs(vUv.y - 0.34);
-          float bandMask = smoothstep(0.11, 0.025, bandCoord);
-          float hairSpec = pow(max(dot(N, Hh), 0.0001), 10.0);
-          float strandBreak = 0.72 + 0.28 * sin(vUv.x * 38.0);
-          col += uHairShineColor * bandMask * smoothstep(0.18, 0.72, hairSpec) * strandBreak * 0.38;
+          float shift = clamp((dot(V, L) * 0.09) + (N.y * 0.05), -0.09, 0.09);
+          float bandCoord = abs(vUv.y - (0.36 + shift));
+          float bandMask = smoothstep(0.115, 0.022, bandCoord);
+          float hairSpec = pow(max(dot(N, Hh), 0.0001), 9.0);
+          float strandBreak = 0.68 + 0.32 * sin(vUv.x * 46.0 + vClothWave * 0.6);
+          col += uHairShineColor * bandMask * smoothstep(0.16, 0.70, hairSpec) * strandBreak * 0.44;
+          // Secondary crisp upper silk glint
+          float band2 = smoothstep(0.048, 0.012, abs(vUv.y - (0.58 + shift * 0.6)));
+          col += uSunColor * band2 * smoothstep(0.32, 0.85, hairSpec) * strandBreak * 0.16;
+        }
+
+        float ndv = clamp(dot(N, V), 0.0, 1.0);
+
+        // Soft sunlit sky-blue / white velvet cotton edge sheen on matte hoodie/jacket/shorts
+        if (uSheenStrength > 0.005) {
+          float velvet = pow(max(1.0 - ndv, 0.0001), 2.15);
+          float litBias = 0.45 + 0.55 * max(ndl * 0.5 + 0.5, 0.0);
+          col += uSheenColor * velvet * litBias * uSheenStrength;
         }
 
         // Thin crisp sky-blue / sunlit rim highlight tracing outer silhouettes cleanly
-        float ndv = clamp(dot(N, V), 0.0, 1.0);
         float rimRaw = pow(max(1.0 - ndv, 0.0001), uRimPower);
         float rimWrap = 0.42 + 0.58 * max(ndl * 0.5 + 0.5, 0.0);
         float rimCrisp = smoothstep(0.32, 0.76, rimRaw) * rimWrap;
         col += uRimColor * rimCrisp * uRimStrength;
 
-        // Subtle dark silhouette edge falloff (replaces flicker-prone outlines on thin parts!)
+        // Subtle color-harmonized silhouette edge falloff (replaces harsh black marker lines!)
         float edgeDark = smoothstep(0.24, 0.05, ndv);
-        col = mix(col, col * 0.68, edgeDark * 0.26);
+        col = mix(col, col * 0.70, edgeDark * 0.24);
 
         col = clamp(col, 0.0, 3.5);
         gl_FragColor = vec4(col, 1.0);
@@ -2118,10 +2293,13 @@ export function createAnimeCharMaterial(opts: AnimeCharMaterialOptions): THREE.S
   });
 }
 
-// Flicker-free ultra-thin color-harmonized inverted-hull outline (closed convex hulls ONLY!)
+// Flicker-free ultra-thin color-harmonized inverted-hull outline (supports matching cloth wind!)
 export function createOutlineMaterial(
   colorHex: string | number,
-  thickness = 0.0045
+  thickness = 0.0040,
+  windMode: ClothWindMode = 'none',
+  windStrength = 1.0,
+  sharedUniforms?: SharedCharWindUniforms
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     clipping: true,
@@ -2134,16 +2312,47 @@ export function createOutlineMaterial(
     uniforms: {
       uColor: { value: new THREE.Color(colorHex) },
       uThickness: { value: thickness },
+      uWindMode: { value: WIND_MODE_ID[windMode] },
+      uWindStrength: { value: windStrength },
+      uTime: sharedUniforms ? sharedUniforms.uTime : { value: 0.0 },
+      uSpeedNorm: sharedUniforms ? sharedUniforms.uSpeedNorm : { value: 0.4 },
+      uTurnVel: sharedUniforms ? sharedUniforms.uTurnVel : { value: 0.0 },
+      uJumpVel: sharedUniforms ? sharedUniforms.uJumpVel : { value: 0.0 },
     },
     vertexShader: `
       #include <clipping_planes_pars_vertex>
       uniform float uThickness;
+      uniform int uWindMode;
+      uniform float uWindStrength;
+      uniform float uTime;
+      uniform float uSpeedNorm;
+      uniform float uTurnVel;
+      uniform float uJumpVel;
+      ${CHAR_WIND_GLSL}
       void main() {
-        vec4 baseMv = modelViewMatrix * vec4(position, 1.0);
+        vec3 basePos = position;
+        float wVal = 0.0;
+        float wSlope = 0.0;
+        float wWeight = 0.0;
+        applyCharWind(
+          uWindMode,
+          uWindStrength,
+          uTime,
+          uSpeedNorm,
+          uTurnVel,
+          uJumpVel,
+          uv,
+          normal,
+          basePos,
+          wVal,
+          wSlope,
+          wWeight
+        );
+        vec4 baseMv = modelViewMatrix * vec4(basePos, 1.0);
         float dist = max(length(baseMv.xyz), 0.1);
-        float scaled = clamp(uThickness * clamp(dist * 0.22, 0.85, 1.85), 0.0032, 0.011);
+        float scaled = clamp(uThickness * clamp(dist * 0.22, 0.85, 1.80), 0.0028, 0.0095);
         vec3 n = normalize(normal + vec3(0.0, 1e-6, 0.0));
-        vec3 displaced = position + n * scaled;
+        vec3 displaced = basePos + n * scaled;
         vec4 mvPosition = modelViewMatrix * vec4(displaced, 1.0);
         gl_Position = projectionMatrix * mvPosition;
         #include <clipping_planes_vertex>

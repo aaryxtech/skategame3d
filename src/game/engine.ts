@@ -1938,6 +1938,9 @@ export class SkateGameEngine {
 
     const steerInput = this.getCombinedSteer();
     const tuckInput = this.held.up || this.touchHeld.up;
+    const playerTurnVel = this.phase === 'title'
+      ? Math.sin(this.totalElapsed * 0.8 + 0.5) * 0.16
+      : THREE.MathUtils.clamp(this.playerLatVel / 9.5, -1.2, 1.2);
     updateSkaterPose(
       this.playerRig,
       {
@@ -1952,6 +1955,8 @@ export class SkateGameEngine {
         trickType: this.trickType,
         victory: this.phase === 'finished',
         heightAboveRoad: this.playerY,
+        turnVel: playerTurnVel,
+        jumpVel: this.airborne ? THREE.MathUtils.clamp(this.playerVy / 8.6, -1.2, 1.2) : 0,
       },
       dt
     );
@@ -1971,20 +1976,23 @@ export class SkateGameEngine {
       this._rPos.z + this._rRight.z * this.rivalLat
     );
     this.rivalRig.root.rotation.set(0, Math.atan2(-this._rTan.x, -this._rTan.z), 0);
+    const rivalCurv = tr.getCurvatureAtS(this.rivalS);
     updateSkaterPose(
       this.rivalRig,
       {
         time: this.totalElapsed + 1.2,
         speedNorm: THREE.MathUtils.clamp(this.rivalSpeed / 26, 0, 1.15),
-        steer: THREE.MathUtils.clamp(tr.getCurvatureAtS(this.rivalS) * 90, -0.8, 0.8),
+        steer: THREE.MathUtils.clamp(rivalCurv * 90, -0.8, 0.8),
         tucking: true,
-        sliding: Math.abs(tr.getCurvatureAtS(this.rivalS)) > 0.008,
-        slideDir: Math.sign(tr.getCurvatureAtS(this.rivalS) || 1),
+        sliding: Math.abs(rivalCurv) > 0.008,
+        slideDir: Math.sign(rivalCurv || 1),
         airborne: false,
         airProgress: 0,
         trickType: 'none',
         victory: this.rivalS >= tr.finishS,
         heightAboveRoad: 0,
+        turnVel: THREE.MathUtils.clamp(rivalCurv * 95, -1.0, 1.0),
+        jumpVel: 0,
       },
       dt
     );

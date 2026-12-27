@@ -22,6 +22,7 @@ import {
   createTireTreadTexture,
   createToriiPlaqueTexture,
   createWindbreakerTexture,
+  type SharedCharWindUniforms,
 } from './shaders';
 import type { TrackPalette } from './types';
 
@@ -58,12 +59,23 @@ const _ikFootQ = new THREE.Quaternion();
 
 export interface HairStrand {
   pivot: THREE.Group;
+  lowerPivot?: THREE.Group;
   basePitch: number;
   baseRoll: number;
   baseYaw: number;
   sideOffset: number;
   phase: number;
   swayScale: number;
+  pitch: number;
+  pitchVel: number;
+  roll: number;
+  rollVel: number;
+  yaw: number;
+  yawVel: number;
+  lowerPitch: number;
+  lowerPitchVel: number;
+  lowerRoll: number;
+  lowerRollVel: number;
 }
 
 export interface SkaterRig {
@@ -90,8 +102,11 @@ export interface SkaterRig {
   rightFoot: THREE.Group;
   shadow: THREE.Mesh;
   animMaterials: THREE.ShaderMaterial[];
+  windUniforms: SharedCharWindUniforms;
   wasAirborne: boolean;
   landingSquash: number;
+  turnVelSmooth: number;
+  jumpVelSmooth: number;
   updatePalette: (pal: TrackPalette) => void;
   dispose: () => void;
 }
@@ -100,6 +115,8 @@ export interface SkaterPoseInput {
   time: number;
   speedNorm: number;     // 0..1.2
   steer: number;         // -1..1
+  turnVel?: number;      // lateral carving force (-1..1)
+  jumpVel?: number;      // vertical velocity (-1..1, >0 rising, <0 falling)
   tucking: boolean;
   sliding: boolean;
   slideDir: number;      // -1..1
@@ -128,10 +145,11 @@ function addClosedOutline(mesh: THREE.Mesh, outlineMat: THREE.ShaderMaterial): v
   mesh.add(ol);
 }
 
-// High-segment LatheGeometry with guaranteed OUTWARD normals & upright UVs (bottom y -> top y!)
+// High-segment LatheGeometry with guaranteed OUTWARD normals, upright UVs (bottom y -> top y),
+// and seam-averaged smooth normals so there is ZERO vertical lighting seam down limbs/hoodie!
 function makeLatheSegment(
   radii: Array<[number, number]>,
-  radialSegs = 26,
+  radialSegs = 28,
   scaleX = 1,
   scaleZ = 1
 ): THREE.BufferGeometry {
@@ -142,6 +160,25 @@ function makeLatheSegment(
   const geo = new THREE.LatheGeometry(pts, radialSegs);
   if (scaleX !== 1 || scaleZ !== 1) geo.scale(scaleX, 1, scaleZ);
   geo.computeVertexNormals();
+
+  // Average normals across the lathe wrap seam (column 0 and column radialSegs share the same ring!)
+  const norm = geo.getAttribute('normal') as THREE.BufferAttribute;
+  const ringCount = pts.length;
+  for (let r = 0; r < ringCount; r++) {
+    const i0 = r;
+    const i1 = radialSegs * ringCount + r;
+    if (i1 < norm.count) {
+      const nx = norm.getX(i0) + norm.getX(i1);
+      const ny = norm.getY(i0) + norm.getY(i1);
+      const nz = norm.getZ(i0) + norm.getZ(i1);
+      const len = Math.hypot(nx, ny, nz);
+      if (len > 1e-6) {
+        norm.setXYZ(i0, nx / len, ny / len, nz / len);
+        norm.setXYZ(i1, nx / len, ny / len, nz / len);
+      }
+    }
+  }
+  norm.needsUpdate = true;
   return geo;
 }
 
@@ -800,26 +837,34 @@ export function createSkaterRig(options: {
   const hairTex = createHairTexture(maxAnisotropy, isRival);
   texturesToDispose.push(topTex, shortsTex, sneakerTex, headTex, hairTex);
 
-  // NaN-safe 2-step soft anime toon materials with crisp sky-blue rim highlight
+  // Shared zero-GC wind physics uniform references across all garments, hair & outlines
+  const windUniforms: SharedCharWindUniforms = {
+    uTime: { value: 0.0 },
+    uSpeedNorm: { value: 0.35 },
+    uTurnVel: { value: 0.0 },
+    uJumpVel: { value: 0.0 },
+  };
+
+  // NaN-safe 2-step soft anime film materials with velvet cotton sheen, warm peach skin & real-time wind!
   const skinMat = createAnimeCharMaterial({
-    baseColor: isRival ? '#f7d5be' : '#ffe2cd',
-    shadowColor: '#dbb8c6',
-    terminatorColor: '#f5a998',
-    rimColor: '#c9eaff',
-    rimStrength: 0.44,
-    rimPower: 3.1,
+    baseColor: isRival ? '#f8d7c0' : '#ffe5d2',
+    shadowColor: '#deb7c3',
+    terminatorColor: '#f69f8c',
+    rimColor: '#cfeaff',
+    rimStrength: 0.42,
+    rimPower: 3.0,
     sunDir,
     sunColor,
-    gloss: 0.06,
+    gloss: 0.05,
   });
 
   const headMat = createAnimeCharMaterial({
     baseColor: 0xffffff,
-    shadowColor: '#e1c2d0',
-    terminatorColor: '#f7b9aa',
-    rimColor: '#d0edff',
+    shadowColor: '#e2c0cc',
+    terminatorColor: '#f7b2a2',
+    rimColor: '#d4eeff',
     rimStrength: 0.34,
-    rimPower: 3.2,
+    rimPower: 3.1,
     sunDir,
     sunColor,
     map: headTex,
@@ -828,30 +873,72 @@ export function createSkaterRig(options: {
 
   const hairMat = createAnimeCharMaterial({
     baseColor: 0xffffff,
-    shadowColor: isRival ? '#697ca1' : '#856055',
-    terminatorColor: isRival ? '#7c96bf' : '#ad7256',
-    rimColor: isRival ? '#a8e4ff' : '#ffe0b8',
-    rimStrength: 0.56,
-    rimPower: 2.8,
+    shadowColor: isRival ? '#64799e' : '#855c50',
+    terminatorColor: isRival ? '#7c99c4' : '#b27456',
+    rimColor: isRival ? '#aee6ff' : '#ffe2b8',
+    rimStrength: 0.58,
+    rimPower: 2.7,
     sunDir,
     sunColor,
     map: hairTex,
     hairShine: true,
-    hairShineColor: isRival ? '#8cd4fa' : '#ffd8aa',
-    gloss: 0.28,
+    hairShineColor: isRival ? '#8cd8fc' : '#ffdca8',
+    gloss: 0.26,
+    windMode: 'hair',
+    windStrength: isRival ? 0.55 : 0.95,
+    sharedUniforms: windUniforms,
   });
 
-  const hoodieMat = createAnimeCharMaterial({
+  // Matte cotton hoodie / sporty nylon windbreaker with plush sky-blue velvet sheen & billowing lower hem!
+  const hoodieTorsoMat = createAnimeCharMaterial({
     baseColor: 0xffffff,
-    shadowColor: isRival ? '#6e86ad' : '#7a8cbd',
-    terminatorColor: isRival ? '#85a6cc' : '#94a6dc',
-    rimColor: '#cbe8ff',
-    rimStrength: 0.62,
-    rimPower: 2.85,
+    shadowColor: isRival ? '#6c85ae' : '#7488ba',
+    terminatorColor: isRival ? '#86a9d2' : '#96a8de',
+    rimColor: '#cfeaff',
+    rimStrength: 0.58,
+    rimPower: 2.75,
+    sheenColor: isRival ? '#c6e6ff' : '#dceeff',
+    sheenStrength: isRival ? 0.22 : 0.30,
     sunDir,
     sunColor,
     map: topTex,
-    gloss: isRival ? 0.26 : 0.04,
+    gloss: isRival ? 0.22 : 0.02,
+    windMode: 'torsoHem',
+    windStrength: isRival ? 0.85 : 1.15,
+    sharedUniforms: windUniforms,
+  });
+
+  const hoodieSleeveMat = createAnimeCharMaterial({
+    baseColor: 0xffffff,
+    shadowColor: isRival ? '#6c85ae' : '#7488ba',
+    terminatorColor: isRival ? '#86a9d2' : '#96a8de',
+    rimColor: '#cfeaff',
+    rimStrength: 0.56,
+    rimPower: 2.8,
+    sheenColor: isRival ? '#c6e6ff' : '#dceeff',
+    sheenStrength: isRival ? 0.20 : 0.26,
+    sunDir,
+    sunColor,
+    map: topTex,
+    gloss: isRival ? 0.20 : 0.02,
+    windMode: 'sleeve',
+    windStrength: isRival ? 0.65 : 1.15,
+    sharedUniforms: windUniforms,
+  });
+
+  const hoodieStaticMat = createAnimeCharMaterial({
+    baseColor: 0xffffff,
+    shadowColor: isRival ? '#6c85ae' : '#7488ba',
+    terminatorColor: isRival ? '#86a9d2' : '#96a8de',
+    rimColor: '#cfeaff',
+    rimStrength: 0.54,
+    rimPower: 2.85,
+    sheenColor: isRival ? '#c6e6ff' : '#dceeff',
+    sheenStrength: isRival ? 0.18 : 0.26,
+    sunDir,
+    sunColor,
+    map: topTex,
+    gloss: isRival ? 0.20 : 0.02,
   });
 
   const hoodieTrimMat = createAnimeCharMaterial({
@@ -859,28 +946,37 @@ export function createSkaterRig(options: {
     shadowColor: isRival ? '#9ab6cf' : '#10172b',
     rimColor: '#cbe8ff',
     rimStrength: 0.42,
+    sheenColor: '#d0e8ff',
+    sheenStrength: 0.16,
     sunDir,
     sunColor,
-    gloss: 0.04,
+    gloss: 0.03,
   });
 
   const shortsMat = createAnimeCharMaterial({
     baseColor: 0xffffff,
-    shadowColor: '#8d98b5',
+    shadowColor: '#8692b0',
     rimColor: '#c4e2ff',
     rimStrength: 0.36,
-    rimPower: 3.1,
+    rimPower: 3.0,
+    sheenColor: '#b8d8f8',
+    sheenStrength: 0.18,
     sunDir,
     sunColor,
     map: shortsTex,
-    gloss: 0.03,
+    gloss: 0.02,
+    windMode: 'shortsHem',
+    windStrength: 0.85,
+    sharedUniforms: windUniforms,
   });
 
   const sockMat = createAnimeCharMaterial({
-    baseColor: '#f5f7fc',
-    shadowColor: '#b8c4db',
-    rimColor: '#e6f4ff',
-    rimStrength: 0.30,
+    baseColor: '#f6f8fd',
+    shadowColor: '#bac6dc',
+    rimColor: '#e8f5ff',
+    rimStrength: 0.28,
+    sheenColor: '#ffffff',
+    sheenStrength: 0.14,
     sunDir,
     sunColor,
   });
@@ -893,7 +989,7 @@ export function createSkaterRig(options: {
     sunDir,
     sunColor,
     map: sneakerTex,
-    gloss: 0.22,
+    gloss: 0.20,
   });
 
   const soleMat = createAnimeCharMaterial({
@@ -915,14 +1011,32 @@ export function createSkaterRig(options: {
     sunColor,
   });
 
-  // Subtle flicker-free polygonOffset outlines strictly on closed convex torso/pelvis/skull hulls
-  const outlineCloth = createOutlineMaterial(isRival ? '#0f1828' : '#0f162c', 0.0046);
-  const outlineSkin = createOutlineMaterial('#4f2e26', 0.0034);
+  // Subtle flicker-free polygonOffset outlines strictly on closed convex hulls (shared wind = zero detach!)
+  const outlineTorso = createOutlineMaterial(
+    isRival ? '#0f1828' : '#0f162c',
+    0.0040,
+    'torsoHem',
+    isRival ? 0.85 : 1.15,
+    windUniforms
+  );
+  const outlineShorts = createOutlineMaterial(
+    isRival ? '#0f1828' : '#0f162c',
+    0.0038,
+    'shortsHem',
+    0.85,
+    windUniforms
+  );
+  const outlineHood = createOutlineMaterial(isRival ? '#0f1828' : '#0f162c', 0.0036);
+  const outlineSkin = createOutlineMaterial('#4f2e26', 0.0030);
 
-  animMaterials.push(skinMat, headMat, hairMat, hoodieMat, hoodieTrimMat, shortsMat, sockMat, shoeMat, soleMat, cordMat);
+  animMaterials.push(
+    skinMat, headMat, hairMat, hoodieTorsoMat, hoodieSleeveMat, hoodieStaticMat,
+    hoodieTrimMat, shortsMat, sockMat, shoeMat, soleMat, cordMat
+  );
   matsToDispose.push(
-    skinMat, headMat, hairMat, hoodieMat, hoodieTrimMat, shortsMat, sockMat, shoeMat, soleMat, cordMat,
-    outlineCloth, outlineSkin
+    skinMat, headMat, hairMat, hoodieTorsoMat, hoodieSleeveMat, hoodieStaticMat,
+    hoodieTrimMat, shortsMat, sockMat, shoeMat, soleMat, cordMat,
+    outlineTorso, outlineShorts, outlineHood, outlineSkin
   );
 
   // Hips root inside characterGroup (IK drives exact height so feet NEVER detach from grip tape!)
@@ -931,69 +1045,71 @@ export function createSkaterRig(options: {
   hips.position.set(0, 0.72, 0);
   characterGroup.add(hips);
 
-  // Relaxed-fit black athletic shorts pelvis with rounded hem (cleanly wider than upper thighs!)
+  // Flared black athletic shorts pelvis (30 radial segs, wide clean silhouette over hips!)
   const pelvisGeo = makeLatheSegment(
     [
-      [0.106, -0.145],
-      [0.156, -0.120],
-      [0.162, -0.045],
-      [0.142, 0.035],
-      [0.114, 0.105],
+      [0.118, -0.152],
+      [0.166, -0.125],
+      [0.168, -0.048],
+      [0.146, 0.036],
+      [0.116, 0.108],
     ],
-    26,
-    isRival ? 1.05 : 1.09,
-    0.80
+    30,
+    isRival ? 1.06 : 1.11,
+    0.82
   );
   geosToDispose.push(pelvisGeo);
   const pelvis = new THREE.Mesh(pelvisGeo, shortsMat);
   pelvis.castShadow = true;
-  addClosedOutline(pelvis, outlineCloth);
+  addClosedOutline(pelvis, outlineShorts);
   hips.add(pelvis);
 
-  // Shorts thigh cuffs (attached to thighs with generous clearance > thigh radius to prevent Z-fighting!)
+  // Softly flared shorts thigh cuffs (generous clearance > thigh radius = zero clipping/Z-fighting!)
   const shortsLegGeo = makeLatheSegment(
     [
-      [0.072, -0.150],
-      [0.088, -0.140],
-      [0.085, -0.055],
-      [0.078, 0.025],
+      [0.094, -0.156],
+      [0.098, -0.142],
+      [0.092, -0.060],
+      [0.084, 0.028],
     ],
-    24,
+    28,
     1.0,
     0.98
   );
   geosToDispose.push(shortsLegGeo);
 
-  // Anatomically tapered sculpted anime legs (direct children of characterGroup driven by exact 2-bone IK!)
+  // Seamless sculpted anime legs (>= 28-30 radial segs, soft knee curve, bunched crew socks!)
   const buildIKLeg = (): { thigh: THREE.Group; shin: THREE.Group; foot: THREE.Group } => {
     const thigh = new THREE.Group();
     thigh.rotation.order = 'YXZ';
     characterGroup.add(thigh);
 
-    // Shorts leg cuff (radius cleanly wider than skin thigh!)
+    // Flared shorts cuff floating cleanly around upper thigh
     const cuff = new THREE.Mesh(shortsLegGeo, shortsMat);
     cuff.castShadow = true;
     thigh.add(cuff);
 
-    // Smooth thigh curve tapering down toward gentle knee contour
+    // Seamless high-segment thigh curve tapering softly toward knee contour
     const thighGeo = makeLatheSegment(
       isRival
         ? [
-            [0.044, -THIGH_LEN - 0.01],
-            [0.048, -0.31],
-            [0.057, -0.22],
-            [0.064, -0.11],
-            [0.066, -0.03],
+            [0.043, -THIGH_LEN - 0.022],
+            [0.045, -0.34],
+            [0.050, -0.28],
+            [0.058, -0.20],
+            [0.065, -0.10],
+            [0.068, -0.02],
           ]
         : [
-            [0.041, -THIGH_LEN - 0.01],
-            [0.046, -0.31],
-            [0.058, -0.22],
-            [0.067, -0.12],
-            [0.068, -0.03],
+            [0.040, -THIGH_LEN - 0.022],
+            [0.042, -0.34],
+            [0.049, -0.27],
+            [0.060, -0.19],
+            [0.068, -0.10],
+            [0.070, -0.02],
           ],
-      26,
-      0.96,
+      30,
+      0.97,
       1.04
     );
     geosToDispose.push(thighGeo);
@@ -1006,32 +1122,36 @@ export function createSkaterRig(options: {
     shin.position.set(0, -THIGH_LEN, 0);
     thigh.add(shin);
 
-    // Smooth knee cap contour blending seamlessly
-    const kneeGeo = new THREE.SphereGeometry(isRival ? 0.044 : 0.042, 18, 14);
-    kneeGeo.scale(0.96, 1.06, 1.02);
+    // Smooth blended knee curve overlapping thigh top & calf seamlessly (no bare sphere ball-joint look!)
+    const kneeGeo = new THREE.SphereGeometry(isRival ? 0.044 : 0.041, 24, 18);
+    kneeGeo.scale(0.95, 1.18, 1.05);
     geosToDispose.push(kneeGeo);
-    shin.add(new THREE.Mesh(kneeGeo, skinMat));
+    const kneeMesh = new THREE.Mesh(kneeGeo, skinMat);
+    kneeMesh.position.set(0, -0.004, -0.002);
+    shin.add(kneeMesh);
 
-    // Contoured anime calf muscle -> slender ankle (slightly straighter athletic calf for Ren)
+    // Contoured anime calf -> slender ankle (30 radial segs!)
     const calfGeo = makeLatheSegment(
       isRival
         ? [
-            [0.030, -SHIN_LEN + 0.01],
-            [0.032, -0.28],
-            [0.041, -0.20],
-            [0.048, -0.12],
-            [0.047, -0.06],
-            [0.043, 0.0],
+            [0.030, -SHIN_LEN + 0.005],
+            [0.031, -0.30],
+            [0.036, -0.24],
+            [0.046, -0.16],
+            [0.049, -0.09],
+            [0.046, -0.03],
+            [0.043, 0.014],
           ]
         : [
-            [0.027, -SHIN_LEN + 0.01],
-            [0.029, -0.28],
-            [0.037, -0.21],
-            [0.046, -0.13],
-            [0.047, -0.07],
-            [0.041, 0.0],
+            [0.026, -SHIN_LEN + 0.005],
+            [0.028, -0.30],
+            [0.034, -0.24],
+            [0.045, -0.16],
+            [0.048, -0.095],
+            [0.044, -0.035],
+            [0.040, 0.014],
           ],
-      26,
+      30,
       0.96,
       1.05
     );
@@ -1040,15 +1160,18 @@ export function createSkaterRig(options: {
     calf.castShadow = true;
     shin.add(calf);
 
-    // Clean white crew sock stepping cleanly over ankle into sneaker (radius +0.005m > ankle!)
+    // Softly bunched white crew socks with subtle cloth fold rings (28 radial segs!)
     const sockGeo = makeLatheSegment(
       [
-        [0.036, -SHIN_LEN + 0.005],
-        [0.036, -0.295],
-        [0.039, -0.235],
-        [0.042, -0.195],
+        [0.035, -SHIN_LEN + 0.004],
+        [0.041, -0.315],
+        [0.037, -0.292],
+        [0.043, -0.268],
+        [0.039, -0.244],
+        [0.044, -0.220],
+        [0.042, -0.194],
       ],
-      24
+      28
     );
     geosToDispose.push(sockGeo);
     const sock = new THREE.Mesh(sockGeo, sockMat);
@@ -1066,178 +1189,200 @@ export function createSkaterRig(options: {
   const leftLeg = buildIKLeg();
   const rightLeg = buildIKLeg();
 
-  // Upper Body Torso: oversized navy pullover hoodie (Girl) / structured windbreaker (Ren)
+  // Upper Body Torso: draped oversized navy hoodie (Girl) / structured dark slate windbreaker (Ren)
   const torso = new THREE.Group();
   setOrderYXZ(torso);
   torso.position.set(0, 0.04, 0);
   hips.add(torso);
 
-  // High-segment (28 radial!) organic draped torso silhouette
+  // Seamless 32-segment draped torso silhouette with flared lower hem lifted slightly off shorts!
   const torsoGeo = makeLatheSegment(
     isRival
       ? [
-          [0.126, -0.015],
-          [0.152, 0.01],
-          [0.148, 0.11],
-          [0.156, 0.24],
-          [0.176, 0.365], // athletic broader boy shoulders!
-          [0.146, 0.43],
-          [0.070, 0.46],
+          [0.148, -0.025], // loose flapping jacket tail hem
+          [0.160, 0.015],
+          [0.154, 0.11],
+          [0.160, 0.24],
+          [0.184, 0.368], // athletic broader boy shoulders
+          [0.152, 0.432],
+          [0.072, 0.462],
         ]
       : [
-          [0.140, -0.02],
-          [0.174, 0.01],   // gathered elastic waist hem
-          [0.180, 0.095],  // cozy oversized navy hoodie billow
-          [0.162, 0.21],
-          [0.168, 0.32],
-          [0.156, 0.41],   // soft sloped shoulders
-          [0.076, 0.445],
+          [0.168, -0.036], // slightly lifted loose oversized bottom hem
+          [0.186, 0.008],
+          [0.192, 0.088],  // cozy billowing oversized navy hoodie drape
+          [0.172, 0.195],
+          [0.174, 0.315],
+          [0.158, 0.410],  // soft sloped raglan shoulders
+          [0.076, 0.448],
         ],
-    28,
-    isRival ? 1.14 : 1.05,
-    0.78
+    32,
+    isRival ? 1.15 : 1.07,
+    0.82
   );
+  // Subtle sculptural rear drape lift on lower hem (zero stiffness!)
+  const tPos = torsoGeo.getAttribute('position') as THREE.BufferAttribute;
+  for (let i = 0; i < tPos.count; i++) {
+    const y = tPos.getY(i);
+    const z = tPos.getZ(i);
+    if (y < 0.12 && z > 0) {
+      const k = Math.max(0, (0.12 - y) / 0.156);
+      tPos.setZ(i, z + k * (isRival ? 0.022 : 0.036));
+      tPos.setY(i, y + k * (isRival ? 0.008 : 0.014));
+    }
+  }
+  torsoGeo.computeVertexNormals();
   geosToDispose.push(torsoGeo);
-  const torsoBody = new THREE.Mesh(torsoGeo, hoodieMat);
+  const torsoBody = new THREE.Mesh(torsoGeo, hoodieTorsoMat);
   torsoBody.castShadow = true;
-  addClosedOutline(torsoBody, outlineCloth);
+  addClosedOutline(torsoBody, outlineTorso);
   torso.add(torsoBody);
 
-  // Soft shoulder slope cap blending torso into arms seamlessly
-  const shoulderGeo = new THREE.SphereGeometry(isRival ? 0.118 : 0.114, 24, 16);
-  shoulderGeo.scale(isRival ? 1.72 : 1.60, 0.58, 0.94);
+  // Soft sloped shoulder transition mantle blending torso into raglan sleeves
+  const shoulderGeo = new THREE.SphereGeometry(isRival ? 0.122 : 0.118, 28, 18);
+  shoulderGeo.scale(isRival ? 1.76 : 1.64, 0.56, 0.96);
   geosToDispose.push(shoulderGeo);
-  const shoulders = new THREE.Mesh(shoulderGeo, hoodieMat);
-  shoulders.position.set(0, isRival ? 0.398 : 0.392, 0);
+  const shoulders = new THREE.Mesh(shoulderGeo, hoodieStaticMat);
+  shoulders.position.set(0, isRival ? 0.400 : 0.394, 0);
   shoulders.castShadow = true;
   torso.add(shoulders);
 
   if (!isRival) {
-    // Visible folded hood resting cleanly around the neck & upper back
+    // Soft folded hood bunched naturally behind her neck & upper back (32 tubular segs!)
     const hoodCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(-0.088, 0.432, -0.052),
-      new THREE.Vector3(-0.116, 0.426, 0.048),
-      new THREE.Vector3(0.0, 0.396, 0.165),
-      new THREE.Vector3(0.116, 0.426, 0.048),
-      new THREE.Vector3(0.088, 0.432, -0.052),
+      new THREE.Vector3(-0.088, 0.436, -0.056),
+      new THREE.Vector3(-0.124, 0.430, 0.052),
+      new THREE.Vector3(0.0, 0.396, 0.180),
+      new THREE.Vector3(0.124, 0.430, 0.052),
+      new THREE.Vector3(0.088, 0.436, -0.056),
     ]);
-    const hoodGeo = new THREE.TubeGeometry(hoodCurve, 28, 0.054, 16, false);
-    hoodGeo.scale(1.06, 0.86, 1.0);
+    const hoodGeo = new THREE.TubeGeometry(hoodCurve, 32, 0.058, 18, false);
+    hoodGeo.scale(1.06, 0.84, 1.02);
     hoodGeo.computeVertexNormals();
     geosToDispose.push(hoodGeo);
-    const hoodCowl = new THREE.Mesh(hoodGeo, hoodieMat);
+    const hoodCowl = new THREE.Mesh(hoodGeo, hoodieStaticMat);
     hoodCowl.castShadow = true;
-    addClosedOutline(hoodCowl, outlineCloth);
+    addClosedOutline(hoodCowl, outlineHood);
     torso.add(hoodCowl);
 
-    // Subtle kangaroo pocket crease at front
-    const pocketGeo = new THREE.SphereGeometry(0.106, 18, 12);
-    pocketGeo.scale(1.26, 0.58, 0.25);
+    // Molded kangaroo pocket contour wrapped organically along the front hoodie belly
+    const pocketGeo = new THREE.SphereGeometry(0.112, 24, 14);
+    pocketGeo.scale(1.30, 0.62, 0.24);
     geosToDispose.push(pocketGeo);
     const pocket = new THREE.Mesh(pocketGeo, hoodieTrimMat);
-    pocket.position.set(0, 0.115, -0.132);
+    pocket.position.set(0, 0.115, -0.144);
     torso.add(pocket);
 
-    // White drawstrings dangling neatly down the chest
-    const cordGeo = new THREE.CylinderGeometry(0.0042, 0.0042, 0.13, 8);
-    geosToDispose.push(cordGeo);
+    // Soft curved drooping hoodie drawstrings with tiny tip aglets
+    const agletGeo = new THREE.CylinderGeometry(0.0046, 0.0046, 0.016, 10);
+    geosToDispose.push(agletGeo);
     for (const s of [-1, 1]) {
-      const c = new THREE.Mesh(cordGeo, cordMat);
-      c.position.set(s * 0.044, 0.355, -0.112);
-      c.rotation.set(-0.20, 0, s * 0.10);
-      torso.add(c);
+      const cCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(s * 0.042, 0.422, -0.098),
+        new THREE.Vector3(s * 0.052, 0.362, -0.132),
+        new THREE.Vector3(s * 0.046, 0.292, -0.146),
+      ]);
+      const cGeo = new THREE.TubeGeometry(cCurve, 12, 0.0040, 8, false);
+      geosToDispose.push(cGeo);
+      torso.add(new THREE.Mesh(cGeo, cordMat));
+      const ag = new THREE.Mesh(agletGeo, hoodieTrimMat);
+      ag.position.set(s * 0.046, 0.285, -0.146);
+      torso.add(ag);
     }
   } else {
-    // Ren's crisp stand-up windbreaker collar & metallic zipper strip
+    // Ren's crisp stand-up popped windbreaker collar & sleek curved front zipper line
     const collarGeo = makeLatheSegment(
       [
-        [0.084, 0.435],
-        [0.072, 0.485],
-        [0.064, 0.492],
+        [0.090, 0.432],
+        [0.080, 0.486],
+        [0.072, 0.502],
       ],
-      24
+      28
     );
     geosToDispose.push(collarGeo);
     const collar = new THREE.Mesh(collarGeo, hoodieTrimMat);
     collar.castShadow = true;
+    addClosedOutline(collar, outlineHood);
     torso.add(collar);
 
-    const zipGeo = new THREE.BoxGeometry(0.012, 0.44, 0.010);
+    const zipCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0, 0.01, -0.132),
+      new THREE.Vector3(0, 0.22, -0.136),
+      new THREE.Vector3(0, 0.435, -0.105),
+    ]);
+    const zipGeo = new THREE.TubeGeometry(zipCurve, 14, 0.0065, 8, false);
     geosToDispose.push(zipGeo);
-    const zip = new THREE.Mesh(zipGeo, cordMat);
-    zip.position.set(0, 0.22, -0.128);
-    torso.add(zip);
+    torso.add(new THREE.Mesh(zipGeo, cordMat));
   }
 
-  // Baggy oversized hoodie sleeves (Girl) / tailored athletic sleeves (Ren) + sculpted hands
+  // Wide baggy fluttering hoodie sleeves (Girl) / structured athletic sleeves (Ren) + sculpted hands
   const buildArm = (side: -1 | 1): { upper: THREE.Group; forearm: THREE.Group } => {
     const upper = new THREE.Group();
     setOrderYXZ(upper);
-    upper.position.set(side * (isRival ? 0.205 : 0.198), 0.388, 0);
+    upper.position.set(side * (isRival ? 0.212 : 0.204), 0.388, 0);
     torso.add(upper);
 
     const sleeveUGeo = makeLatheSegment(
       isRival
         ? [
-            [0.054, -0.255],
-            [0.058, -0.15],
-            [0.064, -0.05],
-            [0.060, 0.035],
+            [0.056, -0.258],
+            [0.060, -0.16],
+            [0.068, -0.055],
+            [0.064, 0.038],
           ]
         : [
-            [0.064, -0.255],
-            [0.072, -0.165], // natural draped baggy hoodie sleeve (zero torso clipping!)
-            [0.070, -0.05],
-            [0.066, 0.035],
+            [0.070, -0.258], // loose overhanging baggy raglan upper sleeve
+            [0.082, -0.160],
+            [0.078, -0.055],
+            [0.072, 0.038],
           ],
-      24
+      28
     );
     geosToDispose.push(sleeveUGeo);
-    const sleeveU = new THREE.Mesh(sleeveUGeo, hoodieMat);
+    const sleeveU = new THREE.Mesh(sleeveUGeo, hoodieSleeveMat);
     sleeveU.castShadow = true;
     upper.add(sleeveU);
 
     const forearm = new THREE.Group();
     setOrderYXZ(forearm);
-    forearm.position.set(0, -0.24, 0);
+    forearm.position.set(0, -0.242, 0);
     upper.add(forearm);
 
     const sleeveFGeo = makeLatheSegment(
       isRival
         ? [
-            [0.042, -0.225],
-            [0.047, -0.16],
-            [0.053, -0.075],
-            [0.054, 0.018],
+            [0.043, -0.228],
+            [0.050, -0.158],
+            [0.056, -0.072],
+            [0.056, 0.020],
           ]
         : [
-            [0.046, -0.225], // distinct taper into ribbed cuff!
-            [0.064, -0.165],
-            [0.072, -0.08],
-            [0.064, 0.018],
+            [0.048, -0.226], // flared gathered drape tapering into wrist cuff
+            [0.072, -0.162],
+            [0.080, -0.078],
+            [0.070, 0.020],
           ],
-      24
+      28
     );
     geosToDispose.push(sleeveFGeo);
-    const sleeveF = new THREE.Mesh(sleeveFGeo, hoodieMat);
+    const sleeveF = new THREE.Mesh(sleeveFGeo, hoodieSleeveMat);
     sleeveF.castShadow = true;
     forearm.add(sleeveF);
 
-    // Distinct ribbed knit sleeve cuff (cleanly wider than wrist!)
+    // Pleated ribbed knit sleeve cuff gripping cleanly around slender wrist
     const cuffGeo = makeLatheSegment(
       [
-        [0.034, -0.260],
-        [0.041, -0.252],
-        [0.045, -0.218],
+        [0.034, -0.262],
+        [0.042, -0.250],
+        [0.046, -0.218],
       ],
-      22
+      26
     );
     geosToDispose.push(cuffGeo);
     forearm.add(new THREE.Mesh(cuffGeo, hoodieTrimMat));
 
     const hand = buildSculptedHand(side, skinMat, geosToDispose);
-    hand.position.set(0, -0.254, 0);
-    // Palms face naturally inward toward body with thumbs forward (-Z)
+    hand.position.set(0, -0.256, 0);
     hand.rotation.y = -side * 1.1;
     forearm.add(hand);
 
@@ -1250,16 +1395,16 @@ export function createSkaterRig(options: {
   // Delicate Neck & Single Watertight Sculpted Anime Head (ZERO overlapping face shell!)
   const head = new THREE.Group();
   setOrderYXZ(head);
-  head.position.set(0, isRival ? 0.455 : 0.445, 0);
+  head.position.set(0, isRival ? 0.458 : 0.448, 0);
   torso.add(head);
 
   const neckGeo = makeLatheSegment(
     [
-      [0.044, -0.012],
+      [0.045, -0.015],
       [0.035, 0.045],
-      [0.037, 0.095],
+      [0.037, 0.098],
     ],
-    20
+    28
   );
   geosToDispose.push(neckGeo);
   const neck = new THREE.Mesh(neckGeo, skinMat);
@@ -1267,7 +1412,7 @@ export function createSkaterRig(options: {
   head.add(neck);
 
   // Single watertight sculpted anime head with phiStart = PI*0.5 so u=0.5 centers EXACTLY on -Z face!
-  const skullGeo = new THREE.SphereGeometry(0.112, 32, 24, Math.PI * 0.5, Math.PI * 2);
+  const skullGeo = new THREE.SphereGeometry(0.112, 36, 26, Math.PI * 0.5, Math.PI * 2);
   const sPos = skullGeo.getAttribute('position') as THREE.BufferAttribute;
   for (let i = 0; i < sPos.count; i++) {
     let x = sPos.getX(i);
@@ -1295,7 +1440,7 @@ export function createSkaterRig(options: {
   head.add(skull);
 
   // Subtle sculpted anime ears
-  const earGeo = new THREE.SphereGeometry(0.022, 12, 10);
+  const earGeo = new THREE.SphereGeometry(0.022, 16, 12);
   earGeo.scale(0.42, 1.04, 0.72);
   geosToDispose.push(earGeo);
   for (const s of [-1, 1]) {
@@ -1304,8 +1449,8 @@ export function createSkaterRig(options: {
     head.add(ear);
   }
 
-  // Close-fitting sculpted hair base shell (hugging skull cleanly, NOT a giant sphere helmet!)
-  const crownGeo = new THREE.SphereGeometry(0.119, 28, 22);
+  // Close-fitting sculpted hair base shell (hugging skull cleanly with anisotropic angel-ring sheen!)
+  const crownGeo = new THREE.SphereGeometry(0.119, 32, 24);
   crownGeo.scale(1.01, 1.02, 1.06);
   const cPos = crownGeo.getAttribute('position') as THREE.BufferAttribute;
   for (let i = 0; i < cPos.count; i++) {
@@ -1324,20 +1469,49 @@ export function createSkaterRig(options: {
   crown.castShadow = true;
   head.add(crown);
 
-  // Layered solid single-sided curved CatmullRomCurve3 hair locks (ZERO double-sided flickering!)
+  // Layered solid single-sided curved hair locks with 2-segment damped spring chains!
   const hairStrands: HairStrand[] = [];
+  const makeSpringStrand = (
+    pivot: THREE.Group,
+    lowerPivot: THREE.Group | undefined,
+    basePitch: number,
+    baseRoll: number,
+    baseYaw: number,
+    sideOffset: number,
+    phase: number,
+    swayScale: number
+  ): HairStrand => ({
+    pivot,
+    lowerPivot,
+    basePitch,
+    baseRoll,
+    baseYaw,
+    sideOffset,
+    phase,
+    swayScale,
+    pitch: basePitch,
+    pitchVel: 0,
+    roll: baseRoll,
+    rollVel: 0,
+    yaw: baseYaw,
+    yawVel: 0,
+    lowerPitch: 0.08,
+    lowerPitchVel: 0,
+    lowerRoll: 0,
+    lowerRollVel: 0,
+  });
 
   if (!isRival) {
-    // 5 wispy curved forehead bangs framing her face naturally
-    const bangXs = [-0.070, -0.034, 0.0, 0.034, 0.070];
+    // 6 soft wispy curved forehead bangs framing her expressive anime face
+    const bangXs = [-0.078, -0.048, -0.016, 0.016, 0.048, 0.078];
     bangXs.forEach((bx, idx) => {
       const geo = makeTaperedHairTube(
         [
-          new THREE.Vector3(bx * 0.85, 0.295, -0.042),
-          new THREE.Vector3(bx * 1.02, 0.245, -0.105 + Math.abs(bx) * 0.28),
-          new THREE.Vector3(bx * 1.12, 0.182 + (idx % 2) * 0.012, -0.106 + Math.abs(bx) * 0.34),
+          new THREE.Vector3(bx * 0.84, 0.296, -0.042),
+          new THREE.Vector3(bx * 1.02, 0.244, -0.106 + Math.abs(bx) * 0.28),
+          new THREE.Vector3(bx * 1.14, 0.180 + (idx % 2) * 0.014, -0.108 + Math.abs(bx) * 0.34),
         ],
-        0.024, 0.021, 0.005, 1.25, 0.55, 10, 10
+        0.022, 0.019, 0.004, 1.25, 0.55, 10, 12
       );
       geosToDispose.push(geo);
       const b = new THREE.Mesh(geo, hairMat);
@@ -1345,7 +1519,7 @@ export function createSkaterRig(options: {
       head.add(b);
     });
 
-    // 2 sculpted cheek-framing sidelocks
+    // 2 sculpted cheek-framing sidelocks (spring driven)
     for (const s of [-1, 1]) {
       const pivot = new THREE.Group();
       setOrderYXZ(pivot);
@@ -1353,107 +1527,106 @@ export function createSkaterRig(options: {
       const geo = makeTaperedHairTube(
         [
           new THREE.Vector3(0, 0, 0),
-          new THREE.Vector3(s * 0.015, -0.10, -0.008),
-          new THREE.Vector3(s * 0.005, -0.22, 0.018),
+          new THREE.Vector3(s * 0.016, -0.105, -0.008),
+          new THREE.Vector3(s * 0.006, -0.228, 0.020),
         ],
-        0.028, 0.026, 0.006, 0.9, 1.1, 12, 10
+        0.028, 0.025, 0.005, 0.92, 1.08, 12, 12
       );
       geosToDispose.push(geo);
       const m = new THREE.Mesh(geo, hairMat);
       m.castShadow = true;
       pivot.add(m);
       head.add(pivot);
-      hairStrands.push({
-        pivot,
-        basePitch: 0.10,
-        baseRoll: 0,
-        baseYaw: 0,
-        sideOffset: s,
-        phase: s * 0.9,
-        swayScale: 0.55,
-      });
+      hairStrands.push(makeSpringStrand(pivot, undefined, 0.10, 0, 0, s, s * 0.9, 0.58));
     }
 
-    // 7 flowing layered espresso-brown back locks cascading smoothly past her shoulders & hood!
+    // 10 flowing layered espresso-brown back locks built as 2-SEGMENT DAMPED SPRING CHAINS!
     const backSpecs = [
-      { x: -0.098, y: 0.232, z: 0.068, yaw: -0.26, len: 0.36, r: 0.036, phase: 0.1 },
-      { x: -0.066, y: 0.242, z: 0.098, yaw: -0.16, len: 0.42, r: 0.042, phase: 0.7 },
-      { x: -0.032, y: 0.248, z: 0.114, yaw: -0.08, len: 0.46, r: 0.044, phase: 1.3 },
-      { x: 0.0,    y: 0.250, z: 0.120, yaw: 0.0,   len: 0.48, r: 0.046, phase: 1.9 },
-      { x: 0.032,  y: 0.248, z: 0.114, yaw: 0.08,  len: 0.46, r: 0.044, phase: 2.5 },
-      { x: 0.066,  y: 0.242, z: 0.098, yaw: 0.16,  len: 0.42, r: 0.042, phase: 3.1 },
-      { x: 0.098,  y: 0.232, z: 0.068, yaw: 0.26,  len: 0.36, r: 0.036, phase: 3.7 },
+      { x: -0.106, y: 0.230, z: 0.062, yaw: -0.28, len: 0.36, r: 0.034, phase: 0.1 },
+      { x: -0.084, y: 0.238, z: 0.084, yaw: -0.22, len: 0.41, r: 0.039, phase: 0.5 },
+      { x: -0.060, y: 0.244, z: 0.100, yaw: -0.15, len: 0.45, r: 0.042, phase: 1.0 },
+      { x: -0.036, y: 0.248, z: 0.112, yaw: -0.09, len: 0.48, r: 0.044, phase: 1.4 },
+      { x: -0.012, y: 0.250, z: 0.119, yaw: -0.03, len: 0.50, r: 0.045, phase: 1.8 },
+      { x: 0.012,  y: 0.250, z: 0.119, yaw: 0.03,  len: 0.50, r: 0.045, phase: 2.3 },
+      { x: 0.036,  y: 0.248, z: 0.112, yaw: 0.09,  len: 0.48, r: 0.044, phase: 2.7 },
+      { x: 0.060,  y: 0.244, z: 0.100, yaw: 0.15,  len: 0.45, r: 0.042, phase: 3.1 },
+      { x: 0.084,  y: 0.238, z: 0.084, yaw: 0.22,  len: 0.41, r: 0.039, phase: 3.6 },
+      { x: 0.106,  y: 0.230, z: 0.062, yaw: 0.28,  len: 0.36, r: 0.034, phase: 4.1 },
     ];
     for (const sp of backSpecs) {
+      const upperLen = sp.len * 0.48;
+      const lowerLen = sp.len * 0.54;
       const pivot = new THREE.Group();
       setOrderYXZ(pivot);
       pivot.position.set(sp.x, sp.y, sp.z);
-      const geo = makeTaperedHairTube(
+
+      const uGeo = makeTaperedHairTube(
         [
           new THREE.Vector3(0, 0, 0),
-          new THREE.Vector3(sp.x * 0.18, -sp.len * 0.36, 0.055),
-          new THREE.Vector3(sp.x * 0.32, -sp.len * 0.72, 0.115),
-          new THREE.Vector3(sp.x * 0.40, -sp.len, 0.165),
+          new THREE.Vector3(sp.x * 0.12, -upperLen * 0.52, 0.036),
+          new THREE.Vector3(sp.x * 0.20, -upperLen, 0.072),
         ],
-        sp.r, sp.r * 1.08, 0.008, 1.35, 0.58, 14, 12
+        sp.r, sp.r * 1.04, sp.r * 0.72, 1.38, 0.58, 10, 12
       );
-      geosToDispose.push(geo);
-      const m = new THREE.Mesh(geo, hairMat);
-      m.castShadow = true;
-      pivot.add(m);
+      geosToDispose.push(uGeo);
+      const uMesh = new THREE.Mesh(uGeo, hairMat);
+      uMesh.castShadow = true;
+      pivot.add(uMesh);
+
+      const lowerPivot = new THREE.Group();
+      setOrderYXZ(lowerPivot);
+      lowerPivot.position.set(sp.x * 0.20, -upperLen + 0.012, 0.072);
+      const lGeo = makeTaperedHairTube(
+        [
+          new THREE.Vector3(0, 0, 0),
+          new THREE.Vector3(sp.x * 0.12, -lowerLen * 0.48, 0.056),
+          new THREE.Vector3(sp.x * 0.22, -lowerLen, 0.108),
+        ],
+        sp.r * 0.78, sp.r * 0.62, 0.006, 1.36, 0.54, 10, 12
+      );
+      geosToDispose.push(lGeo);
+      const lMesh = new THREE.Mesh(lGeo, hairMat);
+      lMesh.castShadow = true;
+      lowerPivot.add(lMesh);
+      pivot.add(lowerPivot);
+
       head.add(pivot);
-      hairStrands.push({
-        pivot,
-        basePitch: 0.20,
-        baseRoll: 0,
-        baseYaw: sp.yaw,
-        sideOffset: sp.x / 0.1,
-        phase: sp.phase,
-        swayScale: 1.0,
-      });
+      hairStrands.push(makeSpringStrand(pivot, lowerPivot, 0.18, 0, sp.yaw, sp.x / 0.10, sp.phase, 1.0));
     }
   } else {
-    // Ren's sleek swept-back short dark anime hair locks
-    const renFront = [-0.068, -0.024, 0.024, 0.068];
+    // Ren's layered wind-swept short dark anime hair locks (5 front + 7 dynamic back!)
+    const renFront = [-0.074, -0.038, 0.0, 0.038, 0.074];
     for (const bx of renFront) {
       const geo = makeTaperedHairTube(
         [
-          new THREE.Vector3(bx * 0.75, 0.295, -0.038),
-          new THREE.Vector3(bx * 0.95, 0.255, -0.102),
-          new THREE.Vector3(bx * 1.18, 0.215, -0.075),
+          new THREE.Vector3(bx * 0.75, 0.296, -0.038),
+          new THREE.Vector3(bx * 0.96, 0.256, -0.104),
+          new THREE.Vector3(bx * 1.18, 0.212, -0.076),
         ],
-        0.026, 0.022, 0.006, 1.25, 0.65, 8, 10
+        0.025, 0.022, 0.005, 1.25, 0.65, 8, 12
       );
       geosToDispose.push(geo);
       head.add(new THREE.Mesh(geo, hairMat));
     }
 
-    for (let i = -2; i <= 2; i++) {
+    for (let i = -3; i <= 3; i++) {
       const pivot = new THREE.Group();
       setOrderYXZ(pivot);
-      pivot.position.set(i * 0.038, 0.242, 0.095 - Math.abs(i) * 0.014);
+      pivot.position.set(i * 0.031, 0.244, 0.098 - Math.abs(i) * 0.014);
       const geo = makeTaperedHairTube(
         [
           new THREE.Vector3(0, 0, 0),
-          new THREE.Vector3(i * 0.012, -0.055, 0.055),
-          new THREE.Vector3(i * 0.020, -0.115, 0.108),
+          new THREE.Vector3(i * 0.012, -0.058, 0.058),
+          new THREE.Vector3(i * 0.020, -0.125, 0.116),
         ],
-        0.030, 0.024, 0.006, 1.2, 0.72, 10, 10
+        0.028, 0.023, 0.005, 1.22, 0.68, 10, 12
       );
       geosToDispose.push(geo);
       const m = new THREE.Mesh(geo, hairMat);
       m.castShadow = true;
       pivot.add(m);
       head.add(pivot);
-      hairStrands.push({
-        pivot,
-        basePitch: 0.26,
-        baseRoll: 0,
-        baseYaw: i * 0.14,
-        sideOffset: i * 0.4,
-        phase: i * 1.1,
-        swayScale: 0.55,
-      });
+      hairStrands.push(makeSpringStrand(pivot, undefined, 0.24, 0, i * 0.13, i * 0.35, i * 1.05, 0.58));
     }
   }
 
@@ -1514,22 +1687,58 @@ export function createSkaterRig(options: {
     rightFoot: rightLeg.foot,
     shadow,
     animMaterials,
+    windUniforms,
     wasAirborne: false,
     landingSquash: 0,
+    turnVelSmooth: 0,
+    jumpVelSmooth: 0,
     updatePalette,
     dispose,
   };
 }
 
+// Frame-rate independent damped second-order spring step (clamped safeDt = zero explosion!)
+function stepSpring(
+  val: number,
+  vel: number,
+  target: number,
+  stiffness: number,
+  damping: number,
+  dt: number
+): [number, number] {
+  const acc = (target - val) * stiffness - vel * damping;
+  const nextVel = vel + acc * dt;
+  const nextVal = val + nextVel * dt;
+  return [
+    THREE.MathUtils.clamp(nextVal, -1.5, 1.8),
+    THREE.MathUtils.clamp(nextVel, -14, 14),
+  ];
+}
+
 export function updateSkaterPose(rig: SkaterRig, pose: SkaterPoseInput, dt: number): void {
   const safeDt = Math.min(Math.max(dt, 0.0001), 0.05);
+
+  // Smooth wind physics inputs (shared O(1) uniform object drives hoodie hem, sleeves, shorts, hair & outlines!)
+  const targetTurnVel = THREE.MathUtils.clamp(
+    pose.turnVel !== undefined ? pose.turnVel : pose.steer + (pose.sliding ? pose.slideDir * 0.5 : 0),
+    -1.2,
+    1.2
+  );
+  const targetJumpVel = THREE.MathUtils.clamp(pose.jumpVel ?? 0, -1.2, 1.2);
+  rig.turnVelSmooth = expDamp(rig.turnVelSmooth, targetTurnVel, 8.5, safeDt);
+  rig.jumpVelSmooth = expDamp(rig.jumpVelSmooth, targetJumpVel, 9.0, safeDt);
+
+  rig.windUniforms.uTime.value = pose.time;
+  rig.windUniforms.uSpeedNorm.value = pose.victory ? 0.22 : THREE.MathUtils.clamp(pose.speedNorm, 0, 1.25);
+  rig.windUniforms.uTurnVel.value = pose.victory ? Math.sin(pose.time * 1.4) * 0.14 : rig.turnVelSmooth;
+  rig.windUniforms.uJumpVel.value = pose.victory ? 0 : rig.jumpVelSmooth;
 
   // Smooth landing squash detection & exponential decay
   if (rig.wasAirborne && !pose.airborne) {
     rig.landingSquash = 1.0;
   }
   rig.wasAirborne = pose.airborne;
-  rig.landingSquash = expDamp(rig.landingSquash, 0, 10.5, safeDt);
+  rig.landingSquash = expDamp(rig.landingSquash, 0, 9.5, safeDt);
 
   // Spin wheels matched cleanly to speed
   if (!pose.airborne) {
@@ -1557,48 +1766,56 @@ export function updateSkaterPose(rig: SkaterRig, pose: SkaterPoseInput, dt: numb
   let hipX = 0;
   let hipZ = 0;
   let bodyFacingYaw = -0.56;
-  let torsoX = -0.05;
+  let torsoX = -0.06;
+  let torsoY = 0;
   let torsoZ = 0;
   let flipGap = 0;
 
   if (pose.victory) {
-    // Victory Finish: Tall straight upright pose, relaxed left arm at side & gentle right-hand cheer!
-    const wave = Math.sin(pose.time * 6.5) * 0.14;
-    const bounce = Math.abs(Math.sin(pose.time * 4.5)) * 0.018;
+    // Seamless Victory Finish: stand tall, joyful bounce, both arms raised waving, turn smiling back to camera!
+    const bounce = Math.abs(Math.sin(pose.time * 5.2)) * 0.022;
+    const waveL = Math.sin(pose.time * 7.2) * 0.18;
+    const waveR = Math.sin(pose.time * 7.2 + 0.55) * 0.22;
+    const breeze = Math.sin(pose.time * 2.1) * 0.04;
 
-    boardYaw = expDamp(rig.boardPivot.rotation.y, 0.06, 8, safeDt);
-    leanRoll = expDamp(rig.leanPivot.rotation.z, 0, 8, safeDt);
+    boardYaw = expDamp(rig.boardPivot.rotation.y, 0.08, 7, safeDt);
+    leanRoll = expDamp(rig.leanPivot.rotation.z, breeze * 0.4, 7, safeDt);
 
     rig.boardMesh.position.y = expDamp(rig.boardMesh.position.y, 0, 14, safeDt);
     rig.boardMesh.rotation.x = expDamp(rig.boardMesh.rotation.x, 0, 14, safeDt);
     rig.boardMesh.rotation.y = expDamp(rig.boardMesh.rotation.y, 0, 14, safeDt);
     rig.boardMesh.rotation.z = expDamp(rig.boardMesh.rotation.z, 0, 14, safeDt);
 
-    bodyFacingYaw = expDamp(rig.hips.rotation.y, -0.14, 7, safeDt);
-    hipY = expDamp(rig.hips.position.y, 0.74 + bounce, 10, safeDt);
+    // Turn gently toward trailing camera so her happy anime smile is visible!
+    bodyFacingYaw = expDamp(rig.hips.rotation.y, -0.18, 6, safeDt);
+    hipY = expDamp(rig.hips.position.y, 0.742 + bounce, 9, safeDt);
     hipX = expDamp(rig.hips.position.x, 0, 10, safeDt);
     hipZ = expDamp(rig.hips.position.z, 0, 10, safeDt);
-    torsoX = expDamp(rig.torso.rotation.x, 0.0, 8, safeDt);
-    torsoZ = expDamp(rig.torso.rotation.z, wave * 0.08, 8, safeDt);
+    torsoX = expDamp(rig.torso.rotation.x, 0.03 + Math.sin(pose.time * 2.6) * 0.02, 7, safeDt);
+    torsoY = expDamp(rig.torso.rotation.y, 0.18 + Math.sin(pose.time * 1.8) * 0.06, 6, safeDt);
+    torsoZ = expDamp(rig.torso.rotation.z, breeze * 0.6, 7, safeDt);
 
-    rig.leftUpperArm.rotation.x = expDamp(rig.leftUpperArm.rotation.x, 0.10, 10, safeDt);
-    rig.leftUpperArm.rotation.z = expDamp(rig.leftUpperArm.rotation.z, -0.32, 10, safeDt);
-    rig.leftForearm.rotation.x = expDamp(rig.leftForearm.rotation.x, 0.34, 10, safeDt);
-    rig.leftForearm.rotation.z = expDamp(rig.leftForearm.rotation.z, 0.05, 10, safeDt);
-    rig.rightUpperArm.rotation.x = expDamp(rig.rightUpperArm.rotation.x, 0.65, 10, safeDt);
-    rig.rightUpperArm.rotation.z = expDamp(rig.rightUpperArm.rotation.z, 0.56 + wave, 10, safeDt);
-    rig.rightForearm.rotation.x = expDamp(rig.rightForearm.rotation.x, 0.85, 10, safeDt);
-    rig.rightForearm.rotation.z = expDamp(rig.rightForearm.rotation.z, -0.12, 10, safeDt);
+    // Joyful raised cheering wave with both arms!
+    rig.leftUpperArm.rotation.x = expDamp(rig.leftUpperArm.rotation.x, 0.28, 9, safeDt);
+    rig.leftUpperArm.rotation.z = expDamp(rig.leftUpperArm.rotation.z, -2.35 + waveL, 9, safeDt);
+    rig.leftForearm.rotation.x = expDamp(rig.leftForearm.rotation.x, 0.26, 9, safeDt);
+    rig.leftForearm.rotation.z = expDamp(rig.leftForearm.rotation.z, 0.18 - waveL * 0.4, 9, safeDt);
 
-    rig.head.rotation.x = expDamp(rig.head.rotation.x, -0.02, 8, safeDt);
-    rig.head.rotation.y = expDamp(rig.head.rotation.y, Math.sin(pose.time * 2.2) * 0.16, 8, safeDt);
+    rig.rightUpperArm.rotation.x = expDamp(rig.rightUpperArm.rotation.x, 0.24, 9, safeDt);
+    rig.rightUpperArm.rotation.z = expDamp(rig.rightUpperArm.rotation.z, 2.38 + waveR, 9, safeDt);
+    rig.rightForearm.rotation.x = expDamp(rig.rightForearm.rotation.x, 0.28, 9, safeDt);
+    rig.rightForearm.rotation.z = expDamp(rig.rightForearm.rotation.z, -0.18 - waveR * 0.4, 9, safeDt);
+
+    rig.head.rotation.x = expDamp(rig.head.rotation.x, -0.04, 7, safeDt);
+    rig.head.rotation.y = expDamp(rig.head.rotation.y, 0.28 + Math.sin(pose.time * 2.2) * 0.10, 7, safeDt);
   } else {
     const steer = pose.steer;
     const isSlide = pose.sliding && !pose.airborne;
     const slideSign = isSlide ? (Math.abs(pose.slideDir) > 0.1 ? Math.sign(pose.slideDir) : Math.sign(steer || 1)) : 0;
 
-    const targetBoardYaw = isSlide ? slideSign * 0.68 : steer * 0.12;
-    const targetLeanRoll = isSlide ? -slideSign * 0.24 : -steer * (0.16 + pose.speedNorm * 0.08);
+    // ~42 deg (0.73 rad) strong stylish board yaw on corner slides!
+    const targetBoardYaw = isSlide ? slideSign * 0.73 : steer * 0.13;
+    const targetLeanRoll = isSlide ? -slideSign * 0.27 : -steer * (0.17 + pose.speedNorm * 0.09);
 
     boardYaw = expDamp(rig.boardPivot.rotation.y, targetBoardYaw, 10, safeDt);
     leanRoll = expDamp(rig.leanPivot.rotation.z, targetLeanRoll, 10, safeDt);
@@ -1607,12 +1824,12 @@ export function updateSkaterPose(rig: SkaterRig, pose: SkaterPoseInput, dt: numb
     if (pose.airborne && pose.trickType !== 'none') {
       const p = THREE.MathUtils.clamp(pose.airProgress, 0, 1);
       const ease = 1 - Math.pow(1 - p, 2.1);
-      flipGap = Math.sin(p * Math.PI) * 0.18;
+      flipGap = Math.sin(p * Math.PI) * 0.20;
       rig.boardMesh.position.y = 0;
       if (pose.trickType === 'kickflip') {
-        rig.boardMesh.rotation.set(Math.sin(p * Math.PI) * 0.20, 0, ease * Math.PI * 2);
+        rig.boardMesh.rotation.set(Math.sin(p * Math.PI) * 0.22, 0, ease * Math.PI * 2);
       } else {
-        rig.boardMesh.rotation.set(Math.sin(p * Math.PI) * 0.24, ease * Math.PI * 2, ease * Math.PI * 2);
+        rig.boardMesh.rotation.set(Math.sin(p * Math.PI) * 0.26, ease * Math.PI * 2, ease * Math.PI * 2);
       }
     } else {
       flipGap = expDamp(Math.max(0, rig.characterGroup.position.y - DECK_TOP_Y), 0, 18, safeDt);
@@ -1622,59 +1839,87 @@ export function updateSkaterPose(rig: SkaterRig, pose: SkaterPoseInput, dt: numb
       rig.boardMesh.rotation.z = expDamp(rig.boardMesh.rotation.z, 0, 16, safeDt);
     }
 
-    // Upright, balanced athletic downhill posture (straight spine, natural soft knee bend)
+    // Alive fluid anime breathing + road vibration micro-bob + knee-pump carving!
     const squash = rig.landingSquash;
-    const bounce = pose.airborne ? 0 : Math.sin(pose.time * (8.5 + pose.speedNorm * 8.5)) * 0.008 * pose.speedNorm;
-    const targetHipY = (pose.airborne ? 0.66 : isSlide ? 0.63 : pose.tucking ? 0.66 : 0.71) + bounce - squash * 0.06;
-    const targetFacingYaw = isSlide ? -0.58 + slideSign * 0.18 : -0.58 + steer * 0.12;
+    const sp = THREE.MathUtils.clamp(pose.speedNorm, 0, 1.25);
+    const breath = Math.sin(pose.time * 2.5) * 0.012;
+    const roadVib = pose.airborne ? 0 : Math.sin(pose.time * (13.0 + sp * 11.0)) * 0.006 * sp;
+    const carvePump = pose.airborne ? 0 : -Math.abs(steer) * 0.022;
+    const airTuck = pose.airborne ? -0.055 * Math.sin(THREE.MathUtils.clamp(pose.airProgress, 0, 1) * Math.PI) : 0;
 
-    hipY = expDamp(rig.hips.position.y, THREE.MathUtils.clamp(targetHipY, 0.56, 0.76), 12, safeDt);
-    hipX = expDamp(rig.hips.position.x, -steer * 0.015, 10, safeDt);
-    hipZ = expDamp(rig.hips.position.z, 0.01, 10, safeDt);
+    const targetHipY =
+      (pose.airborne ? 0.67 + airTuck : isSlide ? 0.595 : pose.tucking ? 0.645 : 0.708) +
+      breath * 0.45 +
+      roadVib +
+      carvePump -
+      squash * 0.085;
+
+    const targetFacingYaw = isSlide ? -0.58 + slideSign * 0.24 : -0.56 + steer * 0.14;
+
+    hipY = expDamp(rig.hips.position.y, THREE.MathUtils.clamp(targetHipY, 0.54, 0.76), 13, safeDt);
+    hipX = expDamp(rig.hips.position.x, -steer * 0.020 - (isSlide ? slideSign * 0.022 : 0), 10, safeDt);
+    hipZ = expDamp(rig.hips.position.z, 0.012, 10, safeDt);
     bodyFacingYaw = expDamp(rig.hips.rotation.y, targetFacingYaw, 10, safeDt);
 
-    // Negative X rotation = natural slight forward lean (-Z); near-zero = straight upright torso!
-    const targetTorsoX = pose.airborne ? -0.09 : isSlide ? -0.14 : pose.tucking ? -0.17 : -0.05;
-    torsoX = expDamp(rig.torso.rotation.x, targetTorsoX - squash * 0.08, 12, safeDt);
-    torsoZ = expDamp(rig.torso.rotation.z, -steer * 0.04, 10, safeDt);
+    // S-curve spine twist: hips lean into curve while torso counter-rotates & head looks ahead!
+    const targetTorsoX = (pose.airborne ? -0.10 : isSlide ? -0.18 : pose.tucking ? -0.20 : -0.07) + breath * 1.1;
+    const targetTorsoY = isSlide ? -slideSign * 0.34 : -steer * 0.15;
+    torsoX = expDamp(rig.torso.rotation.x, targetTorsoX - squash * 0.12, 12, safeDt);
+    torsoY = expDamp(rig.torso.rotation.y, targetTorsoY, 10, safeDt);
+    torsoZ = expDamp(rig.torso.rotation.z, -steer * 0.055 - (isSlide ? slideSign * 0.08 : 0), 10, safeDt);
 
-    // Natural relaxed downward arms with gentle elbow bend (NEVER horizontal T-pose!)
+    // Fluid natural downhill arms (relaxed downward balance — never horizontal T-pose!)
     if (isSlide) {
-      const flutter = Math.sin(pose.time * 8.0) * 0.025;
-      rig.leftUpperArm.rotation.x = expDamp(rig.leftUpperArm.rotation.x, 0.18 + flutter, 11, safeDt);
-      rig.leftUpperArm.rotation.z = expDamp(rig.leftUpperArm.rotation.z, -0.46 + steer * 0.08, 11, safeDt);
-      rig.leftForearm.rotation.x = expDamp(rig.leftForearm.rotation.x, 0.38, 11, safeDt);
-      rig.leftForearm.rotation.z = expDamp(rig.leftForearm.rotation.z, 0.04, 11, safeDt);
-      rig.rightUpperArm.rotation.x = expDamp(rig.rightUpperArm.rotation.x, -0.06 - flutter, 11, safeDt);
-      rig.rightUpperArm.rotation.z = expDamp(rig.rightUpperArm.rotation.z, 0.46 + steer * 0.08, 11, safeDt);
-      rig.rightForearm.rotation.x = expDamp(rig.rightForearm.rotation.x, 0.34, 11, safeDt);
-      rig.rightForearm.rotation.z = expDamp(rig.rightForearm.rotation.z, -0.04, 11, safeDt);
+      // Deep slide counter-balance: outer arm lifts higher, inner hand drops skimming near wet asphalt!
+      const flutter = Math.sin(pose.time * 9.5) * 0.032;
+      const rightOuter = slideSign < 0; // sliding left -> right is outer high arm, left drops low
+      const leftTargetZ = rightOuter ? -0.28 + flutter : -1.18 + flutter;
+      const leftTargetX = rightOuter ? 0.42 : 0.24;
+      const rightTargetZ = rightOuter ? 1.18 - flutter : 0.28 - flutter;
+      const rightTargetX = rightOuter ? 0.22 : 0.42;
+
+      rig.leftUpperArm.rotation.x = expDamp(rig.leftUpperArm.rotation.x, leftTargetX, 11, safeDt);
+      rig.leftUpperArm.rotation.z = expDamp(rig.leftUpperArm.rotation.z, leftTargetZ, 11, safeDt);
+      rig.leftForearm.rotation.x = expDamp(rig.leftForearm.rotation.x, rightOuter ? 0.22 : 0.42, 11, safeDt);
+      rig.leftForearm.rotation.z = expDamp(rig.leftForearm.rotation.z, 0.05, 11, safeDt);
+
+      rig.rightUpperArm.rotation.x = expDamp(rig.rightUpperArm.rotation.x, rightTargetX, 11, safeDt);
+      rig.rightUpperArm.rotation.z = expDamp(rig.rightUpperArm.rotation.z, rightTargetZ, 11, safeDt);
+      rig.rightForearm.rotation.x = expDamp(rig.rightForearm.rotation.x, rightOuter ? 0.42 : 0.22, 11, safeDt);
+      rig.rightForearm.rotation.z = expDamp(rig.rightForearm.rotation.z, -0.05, 11, safeDt);
     } else if (pose.airborne) {
-      rig.leftUpperArm.rotation.x = expDamp(rig.leftUpperArm.rotation.x, 0.16, 12, safeDt);
-      rig.leftUpperArm.rotation.z = expDamp(rig.leftUpperArm.rotation.z, -0.44, 12, safeDt);
-      rig.leftForearm.rotation.x = expDamp(rig.leftForearm.rotation.x, 0.42, 12, safeDt);
-      rig.leftForearm.rotation.z = expDamp(rig.leftForearm.rotation.z, 0.06, 12, safeDt);
-      rig.rightUpperArm.rotation.x = expDamp(rig.rightUpperArm.rotation.x, 0.08, 12, safeDt);
-      rig.rightUpperArm.rotation.z = expDamp(rig.rightUpperArm.rotation.z, 0.44, 12, safeDt);
-      rig.rightForearm.rotation.x = expDamp(rig.rightForearm.rotation.x, 0.42, 12, safeDt);
-      rig.rightForearm.rotation.z = expDamp(rig.rightForearm.rotation.z, -0.06, 12, safeDt);
+      const lift = Math.sin(THREE.MathUtils.clamp(pose.airProgress, 0, 1) * Math.PI) * 0.28;
+      rig.leftUpperArm.rotation.x = expDamp(rig.leftUpperArm.rotation.x, 0.18 + lift * 0.3, 12, safeDt);
+      rig.leftUpperArm.rotation.z = expDamp(rig.leftUpperArm.rotation.z, -0.62 - lift, 12, safeDt);
+      rig.leftForearm.rotation.x = expDamp(rig.leftForearm.rotation.x, 0.46, 12, safeDt);
+      rig.leftForearm.rotation.z = expDamp(rig.leftForearm.rotation.z, 0.08, 12, safeDt);
+
+      rig.rightUpperArm.rotation.x = expDamp(rig.rightUpperArm.rotation.x, 0.10 + lift * 0.3, 12, safeDt);
+      rig.rightUpperArm.rotation.z = expDamp(rig.rightUpperArm.rotation.z, 0.62 + lift, 12, safeDt);
+      rig.rightForearm.rotation.x = expDamp(rig.rightForearm.rotation.x, 0.44, 12, safeDt);
+      rig.rightForearm.rotation.z = expDamp(rig.rightForearm.rotation.z, -0.08, 12, safeDt);
     } else {
-      const armSway = steer * 0.08;
-      const flutter = Math.sin(pose.time * 6.8) * 0.03 * pose.speedNorm;
-      const fwd = pose.tucking ? 0.18 : 0.10;
-      rig.leftUpperArm.rotation.x = expDamp(rig.leftUpperArm.rotation.x, fwd + flutter, 10, safeDt);
-      rig.leftUpperArm.rotation.z = expDamp(rig.leftUpperArm.rotation.z, -0.34 + armSway, 10, safeDt);
-      rig.leftForearm.rotation.x = expDamp(rig.leftForearm.rotation.x, pose.tucking ? 0.52 : 0.34, 10, safeDt);
+      // Tiny asymmetric organic micro-corrections like a real downhill skater!
+      const asymL = Math.sin(pose.time * 4.3 + 0.4) * 0.038 * (0.4 + sp * 0.6);
+      const asymR = Math.cos(pose.time * 3.7 + 1.9) * 0.042 * (0.4 + sp * 0.6);
+      const armSway = steer * 0.14;
+      const landBounce = squash * 0.22;
+      const fwd = pose.tucking ? 0.22 : 0.10;
+
+      rig.leftUpperArm.rotation.x = expDamp(rig.leftUpperArm.rotation.x, fwd + asymL, 10, safeDt);
+      rig.leftUpperArm.rotation.z = expDamp(rig.leftUpperArm.rotation.z, -0.36 + armSway - landBounce - Math.abs(asymL) * 0.4, 10, safeDt);
+      rig.leftForearm.rotation.x = expDamp(rig.leftForearm.rotation.x, pose.tucking ? 0.54 : 0.34 + asymL * 0.8, 10, safeDt);
       rig.leftForearm.rotation.z = expDamp(rig.leftForearm.rotation.z, 0.04, 10, safeDt);
 
-      rig.rightUpperArm.rotation.x = expDamp(rig.rightUpperArm.rotation.x, (pose.tucking ? 0.12 : -0.04) - flutter, 10, safeDt);
-      rig.rightUpperArm.rotation.z = expDamp(rig.rightUpperArm.rotation.z, 0.34 + armSway, 10, safeDt);
-      rig.rightForearm.rotation.x = expDamp(rig.rightForearm.rotation.x, pose.tucking ? 0.46 : 0.28, 10, safeDt);
+      rig.rightUpperArm.rotation.x = expDamp(rig.rightUpperArm.rotation.x, (pose.tucking ? 0.16 : -0.03) + asymR, 10, safeDt);
+      rig.rightUpperArm.rotation.z = expDamp(rig.rightUpperArm.rotation.z, 0.36 + armSway + landBounce + Math.abs(asymR) * 0.4, 10, safeDt);
+      rig.rightForearm.rotation.x = expDamp(rig.rightForearm.rotation.x, pose.tucking ? 0.48 : 0.28 + asymR * 0.8, 10, safeDt);
       rig.rightForearm.rotation.z = expDamp(rig.rightForearm.rotation.z, -0.04, 10, safeDt);
     }
 
+    // Head stabilizes looking smoothly ahead into the curve!
     rig.head.rotation.x = expDamp(rig.head.rotation.x, -targetTorsoX * 0.85, 10, safeDt);
-    rig.head.rotation.y = expDamp(rig.head.rotation.y, -bodyFacingYaw * 0.88 + steer * 0.18, 10, safeDt);
+    rig.head.rotation.y = expDamp(rig.head.rotation.y, -(bodyFacingYaw + targetTorsoY) * 0.88 + steer * 0.20, 10, safeDt);
   }
 
   // Apply unified transforms in exact 'YXZ' order
@@ -1683,7 +1928,7 @@ export function updateSkaterPose(rig: SkaterRig, pose: SkaterPoseInput, dt: numb
   rig.characterGroup.position.set(0, DECK_TOP_Y + flipGap, 0);
   rig.hips.position.set(hipX, hipY, hipZ);
   rig.hips.rotation.set(0, bodyFacingYaw, 0);
-  rig.torso.rotation.set(torsoX, 0, torsoZ);
+  rig.torso.rotation.set(torsoX, torsoY, torsoZ);
 
   // EXACT 2-Bone Analytic IK: lock BOTH sneaker soles directly onto the front & rear truck bolts!
   const sinB = Math.sin(boardYaw);
@@ -1694,27 +1939,44 @@ export function updateSkaterPose(rig: SkaterRig, pose: SkaterPoseInput, dt: numb
   const hipHalfW = 0.090;
   const sinH = Math.sin(bodyFacingYaw);
   const cosH = Math.cos(bodyFacingYaw);
-  // Three.js Y-rotation of (side*hipHalfW, -0.04, 0) around Y axis:
   _hipL.set(hipX - hipHalfW * cosH, hipY - 0.04, hipZ + hipHalfW * sinH);
   _hipR.set(hipX + hipHalfW * cosH, hipY - 0.04, hipZ - hipHalfW * sinH);
 
-  // Natural surf-stance foot angle across the deck width matching front-left / rear-right hip orientation
   const frontFootYaw = pose.victory ? boardYaw - 0.16 : boardYaw - 1.16;
   const rearFootYaw = pose.victory ? boardYaw + 0.12 : boardYaw - 1.32;
   solveLegIK(rig.leftThigh, rig.leftShin, rig.leftFoot, _hipL, _ankleL, bodyFacingYaw, frontFootYaw, -1);
   solveLegIK(rig.rightThigh, rig.rightShin, rig.rightFoot, _hipR, _ankleR, bodyFacingYaw, rearFootYaw, 1);
 
-  // Smooth exponential-damped trailing hair sway
+  // Multi-segment Damped Spring Hair Physics (whips back with speed, trails sideways on turns, reacts to jumpVel!)
   if (rig.hairStrands.length > 0) {
-    const sp = THREE.MathUtils.clamp(pose.speedNorm, 0.08, 1.25);
-    const windPitch = pose.victory ? 0.16 : 0.28 + sp * 0.42 + (pose.airborne ? 0.18 : 0);
-    const sideWhip = pose.victory ? 0 : (-pose.steer * 0.34 + (pose.sliding ? -pose.slideDir * 0.34 : 0));
+    const sp = pose.victory ? 0.15 : THREE.MathUtils.clamp(pose.speedNorm, 0.08, 1.25);
+    const jumpPitch = pose.victory ? 0 : -rig.jumpVelSmooth * 0.28; // flare down rising, float up descending!
+    const windPitch = pose.victory ? 0.14 : 0.28 + sp * 0.44 + jumpPitch;
+    const sideWhip = pose.victory
+      ? Math.sin(pose.time * 1.8) * 0.08
+      : -rig.turnVelSmooth * 0.36 - pose.steer * 0.18 + (pose.sliding ? -pose.slideDir * 0.28 : 0);
 
     for (const s of rig.hairStrands) {
-      const wave = Math.sin(pose.time * (8.5 + sp * 7.5) + s.phase) * (0.045 + sp * 0.075) * s.swayScale;
-      s.pivot.rotation.x = expDamp(s.pivot.rotation.x, s.basePitch + windPitch + wave * 0.45, 9, safeDt);
-      s.pivot.rotation.z = expDamp(s.pivot.rotation.z, s.baseRoll + sideWhip * s.swayScale + wave * 0.6, 8.5, safeDt);
-      s.pivot.rotation.y = expDamp(s.pivot.rotation.y, s.baseYaw + sideWhip * 0.14 * s.sideOffset, 8.5, safeDt);
+      const wave = Math.sin(pose.time * (9.2 + sp * 8.0) + s.phase) * (0.042 + sp * 0.080) * s.swayScale;
+      const targetP = s.basePitch + windPitch + wave * 0.42;
+      const targetR = s.baseRoll + sideWhip * s.swayScale + wave * 0.56;
+      const targetY = s.baseYaw + sideWhip * 0.16 * s.sideOffset;
+
+      [s.pitch, s.pitchVel] = stepSpring(s.pitch, s.pitchVel, targetP, 62, 7.6, safeDt);
+      [s.roll, s.rollVel] = stepSpring(s.roll, s.rollVel, targetR, 56, 7.2, safeDt);
+      [s.yaw, s.yawVel] = stepSpring(s.yaw, s.yawVel, targetY, 50, 7.0, safeDt);
+
+      s.pivot.rotation.set(s.pitch, s.yaw, s.roll);
+
+      if (s.lowerPivot) {
+        // Delayed trailing tip whip for lush anime two-stage silk hair momentum!
+        const lWave = Math.sin(pose.time * (11.5 + sp * 9.5) + s.phase - 1.15) * (0.065 + sp * 0.105);
+        const lTargetP = 0.08 + windPitch * 0.48 + lWave * 0.55 - rig.jumpVelSmooth * 0.22;
+        const lTargetR = sideWhip * 0.65 + lWave * 0.65;
+        [s.lowerPitch, s.lowerPitchVel] = stepSpring(s.lowerPitch, s.lowerPitchVel, lTargetP, 42, 5.8, safeDt);
+        [s.lowerRoll, s.lowerRollVel] = stepSpring(s.lowerRoll, s.lowerRollVel, lTargetR, 38, 5.4, safeDt);
+        s.lowerPivot.rotation.set(s.lowerPitch, 0, s.lowerRoll);
+      }
     }
   }
 }
