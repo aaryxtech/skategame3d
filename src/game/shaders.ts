@@ -2898,3 +2898,565 @@ export function createHeadWrapTexture(maxAnisotropy: number, isRival: boolean): 
   return tex;
 }
 
+// ============================================================================
+// HIGH-RESOLUTION PROCEDURAL PBR + ANIME TEXTURES FOR ONCOMING VEHICLES
+// ============================================================================
+
+export type VehiclePaintKind = 'camperVan' | 'sedan' | 'coupe' | 'suv' | 'keiTruck';
+
+// 1024x1024 Automotive Body Paint Map: metallic flake, crisp panel seams, door handles, vents, fuel flap & lower road-splash grime
+export function createCarBodyTexture(
+  kind: VehiclePaintKind,
+  maxAnisotropy: number
+): THREE.CanvasTexture {
+  const size = 1024;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const rand = mulberry32(
+    kind === 'camperVan' ? 9101 : kind === 'sedan' ? 9102 : kind === 'coupe' ? 9103 : kind === 'suv' ? 9104 : 9105
+  );
+
+  // Base automotive clearcoat gradient (sunlit top -> cool sky shade -> subtle bottom road splash)
+  const bg = ctx.createLinearGradient(0, 0, 0, size);
+  if (kind === 'camperVan') {
+    bg.addColorStop(0.0, '#62d1ab');
+    bg.addColorStop(0.45, '#49bc98');
+    bg.addColorStop(0.82, '#3ba182');
+    bg.addColorStop(1.0, '#2c7661');
+  } else if (kind === 'sedan') {
+    bg.addColorStop(0.0, '#f7faff');
+    bg.addColorStop(0.55, '#eef3f8');
+    bg.addColorStop(0.86, '#dce4ee');
+    bg.addColorStop(1.0, '#b8c3d0');
+  } else if (kind === 'coupe') {
+    bg.addColorStop(0.0, '#ffe169');
+    bg.addColorStop(0.48, '#f4c63c');
+    bg.addColorStop(0.84, '#d9a82b');
+    bg.addColorStop(1.0, '#aa811f');
+  } else if (kind === 'suv') {
+    bg.addColorStop(0.0, '#3a506b');
+    bg.addColorStop(0.50, '#28394f');
+    bg.addColorStop(0.84, '#1d293a');
+    bg.addColorStop(1.0, '#141c28');
+  } else {
+    bg.addColorStop(0.0, '#f7f9fb');
+    bg.addColorStop(0.56, '#edf1f5');
+    bg.addColorStop(0.88, '#d5dce4');
+    bg.addColorStop(1.0, '#afb9c4');
+  }
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, size, size);
+
+  // Subtle automotive metallic flake shimmer
+  for (let i = 0; i < 36000; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const bright = rand() > 0.45;
+    ctx.fillStyle = bright
+      ? kind === 'suv'
+        ? 'rgba(180, 212, 248, 0.055)'
+        : 'rgba(255, 255, 255, 0.055)'
+      : 'rgba(12, 20, 34, 0.042)';
+    ctx.fillRect(x, y, 2, 2);
+  }
+
+  // Gentle body shoulder crease highlight + recessed shadow line
+  const creaseY = size * 0.42;
+  const cg = ctx.createLinearGradient(0, creaseY - 22, 0, creaseY + 22);
+  cg.addColorStop(0.0, 'rgba(255,255,255,0)');
+  cg.addColorStop(0.42, 'rgba(255,255,255,0.18)');
+  cg.addColorStop(0.54, 'rgba(12,18,30,0.16)');
+  cg.addColorStop(1.0, 'rgba(12,18,30,0)');
+  ctx.fillStyle = cg;
+  ctx.fillRect(0, creaseY - 22, size, 44);
+
+  // Archetype retro stripes & moldings
+  if (kind === 'camperVan') {
+    // Crisp warm cream pinstripe belt accent
+    ctx.fillStyle = '#f6f1e3';
+    ctx.fillRect(0, size * 0.14, size, 28);
+    ctx.fillStyle = '#e0a94c';
+    ctx.fillRect(0, size * 0.17, size, 7);
+  } else if (kind === 'coupe') {
+    // Vintage cream + dark navy retro side accent stripe
+    ctx.fillStyle = '#fbf6e4';
+    ctx.fillRect(0, size * 0.56, size, 26);
+    ctx.fillStyle = '#1f293b';
+    ctx.fillRect(0, size * 0.588, size, 12);
+  } else if (kind === 'sedan') {
+    // 90s JDM black rubber door molding strip
+    ctx.fillStyle = '#242933';
+    ctx.fillRect(0, size * 0.62, size, 24);
+    ctx.fillStyle = 'rgba(220, 232, 245, 0.42)';
+    ctx.fillRect(0, size * 0.615, size, 4);
+  } else if (kind === 'suv') {
+    // Rugged lower matte gunmetal side cladding
+    ctx.fillStyle = '#1a2029';
+    ctx.fillRect(0, size * 0.72, size, size * 0.28);
+    ctx.fillStyle = '#9aa8ba';
+    ctx.fillRect(0, size * 0.715, size, 7);
+  }
+
+  // Crisp automotive panel seam lines (doors, hood/trunk shuts, fender breaks)
+  const seamColor = kind === 'suv' ? 'rgba(6, 10, 18, 0.58)' : 'rgba(20, 30, 44, 0.34)';
+  const seamHi = 'rgba(255, 255, 255, 0.20)';
+  ctx.lineWidth = 3;
+  const vSeams =
+    kind === 'camperVan'
+      ? [0.22, 0.50, 0.78]
+      : kind === 'keiTruck'
+      ? [0.28, 0.72]
+      : [0.20, 0.48, 0.76];
+  for (const fx of vSeams) {
+    const x = fx * size;
+    ctx.strokeStyle = seamColor;
+    ctx.beginPath();
+    ctx.moveTo(x, size * 0.04);
+    ctx.lineTo(x, size * 0.96);
+    ctx.stroke();
+    ctx.strokeStyle = seamHi;
+    ctx.beginPath();
+    ctx.moveTo(x + 3, size * 0.04);
+    ctx.lineTo(x + 3, size * 0.96);
+    ctx.stroke();
+  }
+
+  // Fuel filler flap silhouette
+  ctx.strokeStyle = seamColor;
+  ctx.lineWidth = 2.5;
+  ctx.strokeRect(size * 0.83, size * 0.31, 56, 48);
+
+  // Subtle cooling vent louvers near rear/side
+  if (kind === 'camperVan' || kind === 'keiTruck') {
+    for (let i = 0; i < 6; i++) {
+      ctx.fillStyle = 'rgba(14, 22, 32, 0.42)';
+      ctx.fillRect(size * 0.81, size * 0.12 + i * 16, 120, 7);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.fillRect(size * 0.81, size * 0.12 + i * 16 + 7, 120, 2);
+    }
+  }
+
+  // Subtle lower wet-road splash grime gradient & fine specks
+  const grime = ctx.createLinearGradient(0, size * 0.74, 0, size);
+  grime.addColorStop(0.0, 'rgba(30, 38, 48, 0)');
+  grime.addColorStop(1.0, kind === 'suv' ? 'rgba(10, 14, 18, 0.44)' : 'rgba(42, 50, 62, 0.26)');
+  ctx.fillStyle = grime;
+  ctx.fillRect(0, size * 0.74, size, size * 0.26);
+  for (let i = 0; i < 2400; i++) {
+    const x = rand() * size;
+    const y = size * (0.76 + rand() * 0.24);
+    ctx.fillStyle = `rgba(28, 34, 42, ${0.06 + rand() * 0.14})`;
+    ctx.beginPath();
+    ctx.arc(x, y, 0.8 + rand() * 2.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.anisotropy = Math.max(1, maxAnisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// 1024x512 Reflective Tinted Automotive Glass with Anime Sky Streaks & Subtle Interior Silhouette
+export function createCarGlassTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const w = 1024;
+  const h = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+
+  // Deep reflective blue-grey coastal sky tint
+  const bg = ctx.createLinearGradient(0, 0, 0, h);
+  bg.addColorStop(0.0, '#2a4a6d');
+  bg.addColorStop(0.32, '#1f3956');
+  bg.addColorStop(0.68, '#16283e');
+  bg.addColorStop(1.0, '#0f1b2b');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle dark interior silhouette behind glass (dashboard, seats, headrests)
+  ctx.fillStyle = 'rgba(8, 12, 20, 0.58)';
+  // Dashboard lower silhouette
+  ctx.beginPath();
+  ctx.moveTo(0, h * 0.72);
+  ctx.quadraticCurveTo(w * 0.28, h * 0.62, w * 0.5, h * 0.68);
+  ctx.quadraticCurveTo(w * 0.75, h * 0.62, w, h * 0.72);
+  ctx.lineTo(w, h);
+  ctx.lineTo(0, h);
+  ctx.closePath();
+  ctx.fill();
+
+  // Soft dual seatback + headrest silhouettes
+  for (const sx of [w * 0.29, w * 0.71]) {
+    ctx.beginPath();
+    ctx.roundRect(sx - 68, h * 0.34, 136, h * 0.44, 24);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.roundRect(sx - 44, h * 0.19, 88, 66, 18);
+    ctx.fill();
+  }
+  // Subtle steering wheel top arc silhouette (RHD Japan right side!)
+  ctx.strokeStyle = 'rgba(10, 14, 22, 0.62)';
+  ctx.lineWidth = 14;
+  ctx.beginPath();
+  ctx.arc(w * 0.70, h * 0.72, 54, Math.PI * 1.05, Math.PI * 1.95);
+  ctx.stroke();
+
+  // Crisp Makoto Shinkai diagonal sunlit sky & cloud reflection streaks across glass
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  const streaks = [
+    { x: -120, w: 180, a: 0.30 },
+    { x: 110, w: 56, a: 0.44 },
+    { x: 430, w: 220, a: 0.20 },
+    { x: 700, w: 72, a: 0.36 },
+  ];
+  for (const st of streaks) {
+    const sg = ctx.createLinearGradient(st.x, 0, st.x + 280, h);
+    sg.addColorStop(0.0, `rgba(190, 234, 255, ${st.a * 0.95})`);
+    sg.addColorStop(0.45, `rgba(255, 252, 240, ${st.a * 0.7})`);
+    sg.addColorStop(1.0, 'rgba(120, 190, 240, 0)');
+    ctx.fillStyle = sg;
+    ctx.beginPath();
+    ctx.moveTo(st.x + 190, 0);
+    ctx.lineTo(st.x + 190 + st.w, 0);
+    ctx.lineTo(st.x + st.w, h);
+    ctx.lineTo(st.x, h);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Subtle dark ceramic frit border matrix
+  ctx.strokeStyle = 'rgba(10, 16, 26, 0.78)';
+  ctx.lineWidth = 22;
+  ctx.strokeRect(0, 0, w, h);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.max(1, maxAnisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// 512x256 Dark Slatted Automotive Grille Texture
+export function createCarGrilleTexture(maxAnisotropy: number, meshStyle = false): THREE.CanvasTexture {
+  const w = 512;
+  const h = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#0c0f14';
+  ctx.fillRect(0, 0, w, h);
+
+  if (meshStyle) {
+    ctx.strokeStyle = '#2a323d';
+    ctx.lineWidth = 5;
+    for (let x = -h; x < w + h; x += 26) {
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + h * 0.55, h); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x, h); ctx.lineTo(x + h * 0.55, 0); ctx.stroke();
+    }
+  } else {
+    for (let y = 14; y < h; y += 28) {
+      const sg = ctx.createLinearGradient(0, y, 0, y + 16);
+      sg.addColorStop(0.0, '#464f5c');
+      sg.addColorStop(0.45, '#252b35');
+      sg.addColorStop(1.0, '#090b0f');
+      ctx.fillStyle = sg;
+      ctx.fillRect(10, y, w - 20, 14);
+    }
+    // Vertical structural ribs
+    ctx.fillStyle = '#1b2029';
+    for (let x = 96; x < w - 60; x += 96) {
+      ctx.fillRect(x, 8, 12, h - 16);
+    }
+  }
+
+  // Outer recessed bezel shadow
+  ctx.strokeStyle = '#38414e';
+  ctx.lineWidth = 10;
+  ctx.strokeRect(5, 5, w - 10, h - 10);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.max(1, maxAnisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// 512x256 Authentic Japanese Coastal License Plate (Shonan/Kamakura white passenger or yellow kei)
+export function createJapanesePlateTexture(
+  variant: 'van' | 'sedan' | 'coupe' | 'suv' | 'kei',
+  maxAnisotropy: number
+): THREE.CanvasTexture {
+  const w = 512;
+  const h = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+
+  const isKei = variant === 'kei';
+  const bg = ctx.createLinearGradient(0, 0, 0, h);
+  if (isKei) {
+    bg.addColorStop(0.0, '#f5d244');
+    bg.addColorStop(1.0, '#dcb21f');
+  } else {
+    bg.addColorStop(0.0, '#f9fbfd');
+    bg.addColorStop(1.0, '#dfe6ee');
+  }
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
+
+  const ink = isKei ? '#17191e' : '#145a38';
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 8;
+  ctx.strokeRect(10, 10, w - 20, h - 20);
+
+  const meta =
+    variant === 'van'
+      ? { top: '湘南 502', kana: 'あ', num: '07-24' }
+      : variant === 'sedan'
+      ? { top: '鎌倉 300', kana: 'さ', num: '19-94' }
+      : variant === 'coupe'
+      ? { top: '湘南 500', kana: 'な', num: '86-12' }
+      : variant === 'suv'
+      ? { top: '伊豆 330', kana: 'わ', num: '42-80' }
+      : { top: '湘南 480', kana: 'ろ', num: '31-05' };
+
+  ctx.fillStyle = ink;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 54px sans-serif';
+  ctx.fillText(meta.top, w * 0.5, 68);
+
+  ctx.font = 'bold 74px sans-serif';
+  ctx.fillText(meta.kana, 78, 168);
+
+  ctx.font = 'bold 124px monospace';
+  ctx.fillText(meta.num, w * 0.56, 174);
+
+  // Subtle mounting bolts
+  ctx.fillStyle = '#8b949e';
+  for (const bx of [118, w - 118]) {
+    ctx.beginPath();
+    ctx.arc(bx, 34, 9, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.max(1, maxAnisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// 512x512 Rubber Tire Tread Groove Texture (circumferential channels + micro-sipes)
+export function createTireTreadTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const rand = mulberry32(4401);
+
+  ctx.fillStyle = '#1c1f24';
+  ctx.fillRect(0, 0, size, size);
+
+  // Rubber micro-grain
+  for (let i = 0; i < 16000; i++) {
+    const v = 18 + Math.floor(rand() * 22);
+    ctx.fillStyle = `rgb(${v},${v + 1},${v + 3})`;
+    ctx.fillRect(rand() * size, rand() * size, 2, 2);
+  }
+
+  // Deep circumferential rain grooves
+  ctx.fillStyle = '#090b0e';
+  for (const gx of [size * 0.22, size * 0.42, size * 0.58, size * 0.78]) {
+    ctx.fillRect(gx - 12, 0, 24, size);
+  }
+
+  // Diagonal chevron water-evacuation sipes
+  ctx.strokeStyle = '#0b0d10';
+  ctx.lineWidth = 10;
+  for (let y = -64; y < size + 64; y += 44) {
+    ctx.beginPath();
+    ctx.moveTo(0, y + 18);
+    ctx.lineTo(size * 0.5, y);
+    ctx.lineTo(size, y + 18);
+    ctx.stroke();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(1, 3);
+  tex.anisotropy = Math.max(1, maxAnisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// 512x512 Tire Sidewall Texture with Subtle Raised Rim & Faint Vintage Tire Lettering
+export function createTireSidewallTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#1b1e23';
+  ctx.fillRect(0, 0, size, size);
+
+  const cx = size * 0.5;
+  const cy = size * 0.5;
+  ctx.strokeStyle = '#262b33';
+  ctx.lineWidth = 10;
+  ctx.beginPath();
+  ctx.arc(cx, cy, size * 0.40, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.arc(cx, cy, size * 0.34, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Faint vintage sidewall radial lettering arc
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.fillStyle = 'rgba(182, 192, 206, 0.32)';
+  ctx.font = 'bold 20px sans-serif';
+  ctx.textAlign = 'center';
+  const label = 'SHONAN · TOURING · RADIAL ·';
+  for (let i = 0; i < label.length; i++) {
+    const a = (i / label.length) * Math.PI * 2;
+    ctx.save();
+    ctx.rotate(a);
+    ctx.fillText(label[i], 0, -size * 0.365);
+    ctx.restore();
+  }
+  ctx.restore();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.max(1, maxAnisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// 256x256 Fluted Glass Headlight Lens Texture (warm bright core + Fresnel vertical ribs)
+export function createHeadlightLensTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  const rg = ctx.createRadialGradient(size * 0.5, size * 0.5, 10, size * 0.5, size * 0.5, size * 0.52);
+  rg.addColorStop(0.0, '#ffffff');
+  rg.addColorStop(0.45, '#fff6d6');
+  rg.addColorStop(0.82, '#e6d8aa');
+  rg.addColorStop(1.0, '#9fa8b4');
+  ctx.fillStyle = rg;
+  ctx.fillRect(0, 0, size, size);
+
+  // Subtle vertical fluted glass ribs
+  for (let x = 0; x < size; x += 16) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+    ctx.fillRect(x, 0, 5, size);
+    ctx.fillStyle = 'rgba(130, 140, 155, 0.16)';
+    ctx.fillRect(x + 8, 0, 4, size);
+  }
+
+  ctx.strokeStyle = 'rgba(90, 100, 114, 0.6)';
+  ctx.lineWidth = 10;
+  ctx.strokeRect(4, 4, size - 8, size - 8);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.max(1, maxAnisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// 256x256 Segmented Ruby-Red Taillight Lens (ruby brake + amber blinker + white reverse)
+export function createTaillightLensTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  // Ruby red brake band
+  ctx.fillStyle = '#c4161c';
+  ctx.fillRect(0, 0, size * 0.62, size);
+  const glow = ctx.createRadialGradient(size * 0.31, size * 0.5, 8, size * 0.31, size * 0.5, size * 0.44);
+  glow.addColorStop(0.0, '#ff4d4d');
+  glow.addColorStop(1.0, '#850c12');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, size * 0.62, size);
+
+  // Amber turn blinker segment
+  ctx.fillStyle = '#e88b1e';
+  ctx.fillRect(size * 0.62, 0, size * 0.22, size);
+
+  // Clear white reverse light segment
+  ctx.fillStyle = '#eef2f6';
+  ctx.fillRect(size * 0.84, 0, size * 0.16, size);
+
+  // Fluted lens grid lines
+  ctx.fillStyle = 'rgba(0,0,0,0.22)';
+  for (let y = 0; y < size; y += 16) ctx.fillRect(0, y, size, 3);
+  ctx.fillRect(size * 0.61, 0, 5, size);
+  ctx.fillRect(size * 0.83, 0, 5, size);
+
+  ctx.strokeStyle = '#1d1f24';
+  ctx.lineWidth = 10;
+  ctx.strokeRect(4, 4, size - 8, size - 8);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.max(1, maxAnisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// 512x1024 Retro Coastal Surfboard Texture for Mint Camper Van Roof Rack
+export function createSurfboardTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const w = 512;
+  const h = 1024;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#faf3df';
+  ctx.fillRect(0, 0, w, h);
+
+  // Iconic vintage coastal sunset stripes
+  ctx.fillStyle = '#3aaea6';
+  ctx.fillRect(0, h * 0.28, w, 92);
+  ctx.fillStyle = '#eb714c';
+  ctx.fillRect(0, h * 0.37, w, 62);
+  ctx.fillStyle = '#f2be42';
+  ctx.fillRect(0, h * 0.43, w, 38);
+
+  // Center cedar wood stringer
+  ctx.fillStyle = '#7c5332';
+  ctx.fillRect(w * 0.5 - 7, 0, 14, h);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.max(1, maxAnisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+

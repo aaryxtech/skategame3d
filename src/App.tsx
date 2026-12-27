@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Pause, Play, Volume2, VolumeX } from 'lucide-react';
+import { Map as MapIcon, Pause, Play, Volume2, VolumeX } from 'lucide-react';
 import { SkateGameEngine } from './game/engine';
 import {
   TRACK_PALETTES,
@@ -29,6 +29,12 @@ const INITIAL_HUD: HudSnapshot = {
   finish: null,
   muted: false,
 };
+
+function formatGapText(meters: number): string {
+  if (meters > 0) return `Ren ${meters} m ahead`;
+  if (meters < 0) return `Ren ${Math.abs(meters)} m behind`;
+  return 'Side by side with Ren';
+}
 
 function KeyCap({ children }: { children: React.ReactNode }) {
   return (
@@ -131,6 +137,137 @@ function TrackMinimap({
   );
 }
 
+function AoiTitleLogo({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 380 108"
+      className={className}
+      aria-label="AOI SLOPE"
+    >
+      <defs>
+        <linearGradient id="titleWhiteIce" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#ffffff" />
+          <stop offset="100%" stopColor="#dff4ff" />
+        </linearGradient>
+      </defs>
+      <text
+        x="2"
+        y="30"
+        fill="#ffdf55"
+        fontSize="16"
+        fontWeight="800"
+        letterSpacing="5"
+      >
+        蒼い坂 · DOWNHILL COAST
+      </text>
+      <text
+        x="0"
+        y="90"
+        fill="url(#titleWhiteIce)"
+        fontSize="74"
+        fontWeight="900"
+        fontStyle="italic"
+        letterSpacing="-2"
+      >
+        AOI SLOPE
+      </text>
+      <path
+        d="M4 101 L292 101"
+        stroke="#ffcb2b"
+        strokeWidth="5"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function LoadingOverlay({
+  percent,
+  label,
+  fadingOut,
+}: {
+  percent: number;
+  label: string;
+  fadingOut: boolean;
+}) {
+  const clampedPct = Math.max(1, Math.min(100, Math.round(percent)));
+  return (
+    <div
+      className={`fixed inset-0 z-50 flex flex-col items-center justify-center overflow-hidden transition-opacity duration-500 ease-out ${
+        fadingOut ? 'opacity-0 pointer-events-none' : 'opacity-100'
+      }`}
+      style={{
+        background:
+          'linear-gradient(180deg, #0b3c9d 0%, #1d75d8 38%, #59bdf2 72%, #d8f4ff 100%)',
+      }}
+    >
+      {/* Sunlit anime cumulus glow silhouettes along lower horizon */}
+      <svg
+        viewBox="0 0 1440 420"
+        preserveAspectRatio="xMidYMax slice"
+        className="pointer-events-none absolute inset-x-0 bottom-0 w-full h-[52%] opacity-90"
+        aria-hidden="true"
+      >
+        <defs>
+          <linearGradient id="cloudHighlight" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#fffef8" stopOpacity="0.96" />
+            <stop offset="55%" stopColor="#e8f6ff" stopOpacity="0.88" />
+            <stop offset="100%" stopColor="#9ed5f8" stopOpacity="0.65" />
+          </linearGradient>
+          <linearGradient id="cloudBack" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#f5fbff" stopOpacity="0.72" />
+            <stop offset="100%" stopColor="#7bc2f0" stopOpacity="0.4" />
+          </linearGradient>
+        </defs>
+        <path
+          d="M-60 420 L-60 280 Q80 220 190 255 Q270 150 420 195 Q520 90 690 150 Q800 110 920 175 Q1070 80 1230 165 Q1340 145 1480 225 L1480 420 Z"
+          fill="url(#cloudBack)"
+        />
+        <path
+          d="M-40 420 L-40 325 Q95 275 230 305 Q335 205 495 255 Q605 185 755 245 Q895 190 1040 250 Q1175 170 1320 250 Q1400 260 1480 295 L1480 420 Z"
+          fill="url(#cloudHighlight)"
+        />
+      </svg>
+
+      {/* Subtle warm sun bloom top-right */}
+      <div
+        className="pointer-events-none absolute -top-24 -right-24 w-[420px] h-[420px] rounded-full opacity-50"
+        style={{
+          background:
+            'radial-gradient(circle, rgba(255,252,224,0.85) 0%, rgba(168,230,255,0.28) 48%, rgba(255,255,255,0) 75%)',
+        }}
+      />
+
+      {/* Center lockup */}
+      <div className="relative z-10 flex flex-col items-center px-6 w-full max-w-[440px]">
+        <AoiTitleLogo className="w-[290px] sm:w-[350px] h-auto drop-shadow-[0_6px_22px_rgba(8,28,74,0.42)]" />
+
+        <div className="w-full mt-8 flex items-end justify-between gap-4">
+          <span className="text-white/95 text-xs sm:text-[13px] font-semibold tracking-wide hud-shadow truncate">
+            {label}
+          </span>
+          <span className="text-white font-black italic text-3xl sm:text-4xl leading-none tabular-nums hud-shadow-heavy shrink-0">
+            {clampedPct}%
+          </span>
+        </div>
+
+        {/* Sleek thin white/gold progress bar */}
+        <div className="w-full h-[3px] mt-3 rounded-full bg-white/30 overflow-hidden shadow-[0_1px_10px_rgba(8,24,64,0.35)]">
+          <div
+            className="h-full rounded-full transition-[width] duration-150 ease-out"
+            style={{
+              width: `${clampedPct}%`,
+              background:
+                'linear-gradient(90deg, #ffffff 0%, #fff2b2 65%, #ffd43b 100%)',
+              boxShadow: '0 0 12px rgba(255, 224, 102, 0.85)',
+            }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<SkateGameEngine | null>(null);
@@ -138,17 +275,143 @@ export default function App() {
   const [mapPoints, setMapPoints] = useState<MinimapPoint[]>([]);
   const [showRoadPicker, setShowRoadPicker] = useState(false);
 
+  // Real 1% -> 100% async loading screen state
+  const [loadPct, setLoadPct] = useState(1);
+  const [loadLabel, setLoadLabel] = useState('Preparing coastal road...');
+  const [loadFading, setLoadFading] = useState(false);
+  const [loadRemoved, setLoadRemoved] = useState(false);
+
+  // Cached DOM refs for zero-thrash ticking HUD updates (only mutated when string changes)
+  const timerElRef = useRef<HTMLDivElement | null>(null);
+  const gapElRef = useRef<HTMLDivElement | null>(null);
+  const speedElRef = useRef<HTMLSpanElement | null>(null);
+  const scoreElRef = useRef<HTMLSpanElement | null>(null);
+  const comboElRef = useRef<HTMLSpanElement | null>(null);
+
+  const lastHudRef = useRef<HudSnapshot>(INITIAL_HUD);
+  const lastTextRef = useRef({
+    timer: '',
+    gap: '',
+    speed: '',
+    score: '',
+    combo: '',
+  });
+
+  const syncCachedHudDom = (snap: HudSnapshot, force = false) => {
+    const cache = lastTextRef.current;
+
+    const timerStr = formatRaceTime(snap.timeSec);
+    if (timerElRef.current && (force || timerStr !== cache.timer)) {
+      timerElRef.current.textContent = timerStr;
+      cache.timer = timerStr;
+    }
+
+    const gapStr = formatGapText(snap.rivalGapMeters);
+    if (gapElRef.current && (force || gapStr !== cache.gap)) {
+      gapElRef.current.textContent = gapStr;
+      cache.gap = gapStr;
+    }
+
+    const speedStr = String(snap.speedKmh);
+    if (speedElRef.current && (force || speedStr !== cache.speed)) {
+      speedElRef.current.textContent = speedStr;
+      cache.speed = speedStr;
+    }
+
+    const scoreStr = snap.score.toLocaleString();
+    if (scoreElRef.current && (force || scoreStr !== cache.score)) {
+      scoreElRef.current.textContent = scoreStr;
+      cache.score = scoreStr;
+    }
+
+    const comboStr = snap.combo > 1 ? `x${snap.combo}` : '';
+    if (comboElRef.current && (force || comboStr !== cache.combo)) {
+      comboElRef.current.textContent = comboStr;
+      cache.combo = comboStr;
+    }
+  };
+
+  useEffect(() => {
+    if (hud.phase === 'playing' || hud.phase === 'paused') {
+      syncCachedHudDom(lastHudRef.current, true);
+    }
+  }, [hud.phase]);
+
   useEffect(() => {
     const el = mountRef.current;
     if (!el) return;
-    const engine = new SkateGameEngine(el, (snap) => {
-      setHud(snap);
+
+    let cancelled = false;
+    let holdTimer: number | null = null;
+    let removeTimer: number | null = null;
+
+    const handleHud = (snap: HudSnapshot) => {
+      if (cancelled) return;
+      const prev = lastHudRef.current;
+      lastHudRef.current = snap;
+
+      // Update ticking HUD numbers directly in DOM only when formatted text changes
+      if (snap.phase === 'playing' || snap.phase === 'paused') {
+        syncCachedHudDom(snap, false);
+      }
+
+      // Only trigger React re-render when structural UI state, popups, minimap, or speed lines meaningfully change
+      const prevPopupId = prev.popups.length > 0 ? prev.popups[prev.popups.length - 1].id : -1;
+      const nextPopupId = snap.popups.length > 0 ? snap.popups[snap.popups.length - 1].id : -1;
+      const prevSpeedBucket = snap.phase === 'playing' ? Math.round(prev.speedLineIntensity * 12) : 0;
+      const nextSpeedBucket = snap.phase === 'playing' ? Math.round(snap.speedLineIntensity * 12) : 0;
+      const mapMoved =
+        Math.abs(prev.playerMapPos.x - snap.playerMapPos.x) >= 0.0025 ||
+        Math.abs(prev.playerMapPos.y - snap.playerMapPos.y) >= 0.0025 ||
+        Math.abs(prev.rivalMapPos.x - snap.rivalMapPos.x) >= 0.0025 ||
+        Math.abs(prev.rivalMapPos.y - snap.rivalMapPos.y) >= 0.0025;
+
+      const needsReactUpdate =
+        prev.phase !== snap.phase ||
+        prev.trackId !== snap.trackId ||
+        prev.muted !== snap.muted ||
+        (prev.combo > 1) !== (snap.combo > 1) ||
+        prev.popups.length !== snap.popups.length ||
+        prevPopupId !== nextPopupId ||
+        prev.finish !== snap.finish ||
+        prevSpeedBucket !== nextSpeedBucket ||
+        ((snap.phase === 'playing' || snap.phase === 'paused') && mapMoved);
+
+      if (needsReactUpdate) {
+        setHud(snap);
+      }
+    };
+
+    SkateGameEngine.createAsync(el, handleHud, (percent, label) => {
+      if (cancelled) return;
+      setLoadPct(Math.max(1, Math.min(100, percent)));
+      setLoadLabel(label);
+    }).then((engine) => {
+      if (cancelled) {
+        engine.dispose();
+        return;
+      }
+      engineRef.current = engine;
+      setMapPoints(engine.getMinimapPoints());
+      setLoadPct(100);
+      setLoadLabel('Ready to ride');
+
+      // Hold briefly at 100%, then cross-fade cleanly to reveal the live anime Home Page
+      holdTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        setLoadFading(true);
+        removeTimer = window.setTimeout(() => {
+          if (cancelled) return;
+          setLoadRemoved(true);
+        }, 520);
+      }, 250);
     });
-    engineRef.current = engine;
-    setMapPoints(engine.getMinimapPoints());
 
     return () => {
-      engine.dispose();
+      cancelled = true;
+      if (holdTimer !== null) window.clearTimeout(holdTimer);
+      if (removeTimer !== null) window.clearTimeout(removeTimer);
+      engineRef.current?.dispose();
       engineRef.current = null;
     };
   }, []);
@@ -161,13 +424,6 @@ export default function App() {
     setShowRoadPicker(false);
   };
 
-  const gapText =
-    hud.rivalGapMeters > 0
-      ? `Ren ${hud.rivalGapMeters} m ahead`
-      : hud.rivalGapMeters < 0
-      ? `Ren ${Math.abs(hud.rivalGapMeters)} m behind`
-      : 'Side by side with Ren';
-
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#144ec9]">
       {/* Isolated WebGL Canvas Mount */}
@@ -178,96 +434,73 @@ export default function App() {
         <SpeedLinesOverlay intensity={hud.speedLineIntensity} />
       )}
 
-      {/* TITLE SCREEN OVERLAY (Atmospheric live coastal view unobstructed) */}
+      {/* ANIME HOME PAGE OVERLAY (Live coastal view, drifting clouds & poised skater unobstructed) */}
       {hud.phase === 'title' && (
         <div className="pointer-events-none absolute inset-0 flex flex-col justify-between p-7 sm:p-11">
-          {/* Subtle top-left title lockup over sky negative space */}
-          <div className="pointer-events-auto max-w-md flex flex-col gap-5">
-            <div>
-              <svg viewBox="0 0 380 108" className="w-[310px] sm:w-[360px] h-auto drop-shadow-[0_4px_16px_rgba(12,26,64,0.58)]">
-                <defs>
-                  <linearGradient id="titleGold" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#ffffff" />
-                    <stop offset="100%" stopColor="#d9f0ff" />
-                  </linearGradient>
-                </defs>
-                <text
-                  x="2"
-                  y="30"
-                  fill="#ffdf55"
-                  fontSize="16"
-                  fontWeight="800"
-                  letterSpacing="5"
-                >
-                  蒼い坂 · DOWNHILL COAST
-                </text>
-                <text
-                  x="0"
-                  y="90"
-                  fill="url(#titleGold)"
-                  fontSize="74"
-                  fontWeight="900"
-                  fontStyle="italic"
-                  letterSpacing="-2"
-                >
-                  AOI SLOPE
-                </text>
-                <path
-                  d="M4 101 L292 101"
-                  stroke="#ffcb2b"
-                  strokeWidth="5"
-                  strokeLinecap="round"
-                />
-              </svg>
-            </div>
+          {/* Left/center translucent title lockup over sky negative space */}
+          <div className="pointer-events-auto max-w-md flex flex-col gap-5 mt-4 sm:mt-8">
+            <AoiTitleLogo className="w-[300px] sm:w-[370px] h-auto drop-shadow-[0_4px_18px_rgba(12,26,64,0.58)]" />
 
-            {/* Track Selector */}
-            <div className="flex flex-col sm:flex-row gap-2.5">
-              {(['coastal', 'sunset'] as TrackId[]).map((id) => {
-                const pal = TRACK_PALETTES[id];
-                const active = hud.trackId === id;
-                return (
-                  <button
-                    key={id}
-                    onClick={() => handleSelectTrack(id, false)}
-                    className={`cursor-pointer text-left px-3.5 py-2.5 rounded-lg border transition-colors ${
-                      active
-                        ? 'bg-[rgba(16,32,64,0.82)] border-[#ffd447] text-white shadow-lg'
-                        : 'bg-[rgba(16,32,64,0.48)] border-white/25 text-white/85 hover:bg-[rgba(16,32,64,0.68)]'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2">
-                      <span
-                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: id === 'coastal' ? '#3ac5ff' : '#ffae66' }}
-                      />
-                      <span className="font-bold text-sm leading-tight">{pal.name}</span>
-                    </div>
-                    <div className="text-[11px] text-white/75 mt-0.5 pl-[18px]">
-                      {pal.subtitle}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Start CTA */}
-            <div className="flex items-center gap-3">
+            {/* Primary CTA + Secondary road picker toggle + Mute */}
+            <div className="flex flex-wrap items-center gap-3">
               <button
                 onClick={() => engineRef.current?.startRace()}
-                className="cursor-pointer inline-flex items-center gap-2.5 px-7 py-3 rounded-lg bg-[#ffd43b] hover:bg-[#ffe066] active:scale-[0.98] text-[#142038] font-black text-lg italic tracking-wide shadow-[0_6px_20px_rgba(12,24,52,0.45)] transition-transform"
+                className="cursor-pointer inline-flex items-center gap-2.5 px-7 py-3 rounded-lg bg-[#ffd43b] hover:bg-[#ffe066] active:scale-[0.98] text-[#142038] font-black text-lg italic tracking-wide shadow-[0_6px_22px_rgba(12,24,52,0.48)] transition-transform"
               >
                 <Play className="w-5 h-5 fill-[#142038]" />
-                Ride
+                Ride now
+              </button>
+              <button
+                onClick={() => setShowRoadPicker((v) => !v)}
+                className={`cursor-pointer inline-flex items-center gap-2 px-4 py-3 rounded-lg border font-bold text-sm transition-colors ${
+                  showRoadPicker
+                    ? 'bg-[rgba(16,32,64,0.82)] border-[#ffd447] text-white'
+                    : 'bg-[rgba(14,28,58,0.52)] hover:bg-[rgba(14,28,58,0.74)] border-white/25 text-white/95'
+                }`}
+              >
+                <MapIcon className="w-4 h-4" />
+                Choose a road
               </button>
               <button
                 onClick={() => engineRef.current?.toggleMute()}
-                aria-label="Toggle sound"
-                className="cursor-pointer inline-flex items-center justify-center w-11 h-11 rounded-lg bg-[rgba(14,28,58,0.58)] hover:bg-[rgba(14,28,58,0.78)] text-white border border-white/25 transition-colors"
+                aria-label={hud.muted ? 'Unmute sound' : 'Mute sound'}
+                className="cursor-pointer inline-flex items-center justify-center w-11 h-11 rounded-lg bg-[rgba(14,28,58,0.52)] hover:bg-[rgba(14,28,58,0.74)] text-white border border-white/25 transition-colors"
               >
                 {hud.muted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
               </button>
             </div>
+
+            {/* Expandable Track Selector */}
+            {showRoadPicker && (
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                {(['coastal', 'sunset'] as TrackId[]).map((id) => {
+                  const pal = TRACK_PALETTES[id];
+                  const active = hud.trackId === id;
+                  return (
+                    <button
+                      key={id}
+                      onClick={() => handleSelectTrack(id, false)}
+                      className={`cursor-pointer text-left px-3.5 py-2.5 rounded-lg border transition-colors ${
+                        active
+                          ? 'bg-[rgba(16,32,64,0.86)] border-[#ffd447] text-white shadow-lg'
+                          : 'bg-[rgba(16,32,64,0.54)] border-white/25 text-white/85 hover:bg-[rgba(16,32,64,0.72)]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: id === 'coastal' ? '#3ac5ff' : '#ffae66' }}
+                        />
+                        <span className="font-bold text-sm leading-tight">{pal.name}</span>
+                      </div>
+                      <div className="text-[11px] text-white/75 mt-0.5 pl-[18px]">
+                        {pal.subtitle}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Flat control hint line bottom-left */}
@@ -286,17 +519,23 @@ export default function App() {
         <div className="pointer-events-none absolute inset-0 flex flex-col justify-between p-4 sm:p-5">
           {/* TOP ROW */}
           <div className="flex items-start justify-between gap-2">
-            {/* Top-left: Bold run timer & rival gap */}
+            {/* Top-left: Bold run timer & rival gap (cached DOM refs) */}
             <div className="flex flex-col">
-              <div className="text-white font-black italic text-3xl sm:text-[34px] leading-none tabular-nums hud-shadow">
-                {formatRaceTime(hud.timeSec)}
+              <div
+                ref={timerElRef}
+                className="text-white font-black italic text-3xl sm:text-[34px] leading-none tabular-nums hud-shadow"
+              >
+                {formatRaceTime(lastHudRef.current.timeSec)}
               </div>
-              <div className="text-white/95 font-bold text-xs sm:text-[13px] mt-1 tracking-tight tabular-nums hud-shadow">
-                {gapText}
+              <div
+                ref={gapElRef}
+                className="text-white/95 font-bold text-xs sm:text-[13px] mt-1 tracking-tight tabular-nums hud-shadow"
+              >
+                {formatGapText(lastHudRef.current.rivalGapMeters)}
               </div>
             </div>
 
-            {/* Top-center: Compact translucent control hint pill bar */}
+            {/* Top-center: Compact translucent control hint bar */}
             <div className="hidden md:flex items-center gap-3 px-3.5 py-1.5 rounded-full bg-[rgba(12,24,48,0.46)] border border-white/20 text-white text-[12px] font-semibold">
               <span className="inline-flex items-center gap-1"><KeyCap>←</KeyCap><KeyCap>→</KeyCap> steer</span>
               <span className="inline-flex items-center gap-1"><KeyCap>W</KeyCap> speed up</span>
@@ -330,7 +569,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* CENTER-TOP POPUPS (Past Ren +250, Slide +240, Big kickflip +150, Over the cones +480 x2, Close pass +120...) */}
+          {/* CENTER-TOP POPUPS */}
           <div className="absolute top-[16%] left-1/2 -translate-x-1/2 flex flex-col items-center gap-1 pointer-events-none">
             {hud.popups.slice(-1).map((p) => (
               <div key={p.id} className="animate-popup flex flex-col items-center text-center">
@@ -356,30 +595,39 @@ export default function App() {
 
           {/* BOTTOM ROW */}
           <div className="flex items-end justify-between">
-            {/* Bottom-left: Large italic bold speedometer */}
+            {/* Bottom-left: Large italic bold speedometer (cached DOM ref) */}
             <div className="flex items-baseline gap-1.5">
-              <span className="text-white font-black italic text-5xl sm:text-[62px] leading-none tabular-nums hud-shadow-heavy">
-                {hud.speedKmh}
+              <span
+                ref={speedElRef}
+                className="text-white font-black italic text-5xl sm:text-[62px] leading-none tabular-nums hud-shadow-heavy"
+              >
+                {lastHudRef.current.speedKmh}
               </span>
               <span className="text-white/95 font-bold text-sm sm:text-base tracking-tight hud-shadow">
                 km/h
               </span>
             </div>
 
-            {/* Bottom-right: Score total & golden combo badge */}
+            {/* Bottom-right: Score total & golden combo badge (cached DOM refs) */}
             <div className="flex items-baseline gap-2.5">
-              {hud.combo > 1 && (
-                <span className="font-black italic text-2xl sm:text-3xl text-[#ffd840] hud-shadow-heavy tabular-nums">
-                  x{hud.combo}
-                </span>
-              )}
-              <span className="text-white font-black italic text-4xl sm:text-[48px] leading-none tabular-nums hud-shadow-heavy">
-                {hud.score.toLocaleString()}
+              <span
+                ref={comboElRef}
+                className={`font-black italic text-2xl sm:text-3xl text-[#ffd840] hud-shadow-heavy tabular-nums ${
+                  hud.combo > 1 ? '' : 'hidden'
+                }`}
+              >
+                {lastHudRef.current.combo > 1 ? `x${lastHudRef.current.combo}` : ''}
+              </span>
+              <span
+                ref={scoreElRef}
+                className="text-white font-black italic text-4xl sm:text-[48px] leading-none tabular-nums hud-shadow-heavy"
+              >
+                {lastHudRef.current.score.toLocaleString()}
               </span>
             </div>
           </div>
 
-          {/* Touch Controls (shown only on coarse-pointer / mobile screens) */}
+          {/* Touch Controls (shown only on small mobile screens) */}
           <div className="pointer-events-auto sm:hidden absolute bottom-20 left-3 right-3 flex justify-between items-end opacity-80">
             <div className="flex gap-2">
               <button
@@ -451,7 +699,7 @@ export default function App() {
         </div>
       )}
 
-      {/* FINISH SCREEN OVERLAY (Left-aligned translucent UI over live Torii victory animation!) */}
+      {/* FINISH SCREEN OVERLAY */}
       {hud.phase === 'finished' && hud.finish && (
         <div className="pointer-events-none absolute inset-0 flex flex-col justify-end p-6 sm:p-11">
           <div className="pointer-events-auto max-w-xl flex flex-col gap-4">
@@ -523,6 +771,15 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* FULL-SCREEN 1% -> 100% ASYNC LOADING SCREEN */}
+      {!loadRemoved && (
+        <LoadingOverlay
+          percent={loadPct}
+          label={loadLabel}
+          fadingOut={loadFading}
+        />
       )}
     </div>
   );

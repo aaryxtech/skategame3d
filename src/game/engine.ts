@@ -6,11 +6,10 @@ import {
   buildCorrugatedGuardrailGeometry,
   buildHillsideShrubGeometry,
   buildMountainRangeGeometry,
-  createBarrierMesh,
-  createConeMesh,
   createRetroVehicle,
   createSkaterRig,
   createToriiGate,
+  preloadVehicleAssets,
   updateSkaterPose,
   type SkaterRig,
   type TreePrototype,
@@ -48,9 +47,27 @@ import {
   type TrackId,
 } from './types';
 
+export type LoadProgressCallback = (percent: number, label: string) => void;
+
+// Layer 0 = main camera (all objects), Layer 1 = planar mirror reflection (hero sky-reflecting objects only!)
+const REFLECT_LAYER = 1;
+
+function nextFrame(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+function enableReflectLayer(obj: THREE.Object3D, skip?: Set<THREE.Object3D>): void {
+  obj.traverse((child) => {
+    if (skip && skip.has(child)) return;
+    child.layers.enable(REFLECT_LAYER);
+  });
+}
+
 interface TrafficCar {
   group: THREE.Group;
-  wheels: THREE.Mesh[];
+  wheels: THREE.Object3D[];
+  wheelRadius: number;
+  shadow: THREE.Mesh;
   s: number;
   lateral: number;
   speed: number;
@@ -120,13 +137,13 @@ export class SkateGameEngine {
   private container: HTMLElement;
   private onHudUpdate: (snap: HudSnapshot) => void;
   private isSoftwareGl: boolean;
-  private renderer: THREE.WebGLRenderer;
-  private scene: THREE.Scene;
-  private camera: THREE.PerspectiveCamera;
-  private mirrorCamera: THREE.PerspectiveCamera;
-  private mirrorRT: THREE.WebGLRenderTarget;
+  private renderer!: THREE.WebGLRenderer;
+  private scene!: THREE.Scene;
+  private camera!: THREE.PerspectiveCamera;
+  private mirrorCamera!: THREE.PerspectiveCamera;
+  private mirrorRT!: THREE.WebGLRenderTarget;
   private mirrorClipPlane = new THREE.Plane();
-  private pmremGenerator: THREE.PMREMGenerator;
+  private pmremGenerator!: THREE.PMREMGenerator;
 
   private audio = new SoundEngine();
 
@@ -143,12 +160,14 @@ export class SkateGameEngine {
   private foliageMat!: THREE.ShaderMaterial;
   private keyLight!: THREE.DirectionalLight;
   private hemiLight!: THREE.HemisphereLight;
-  private contactShadowTex: THREE.CanvasTexture;
-  private barrierTex: THREE.CanvasTexture;
-  private fanTex: THREE.CanvasTexture;
-  private roosterTex: THREE.CanvasTexture;
-  private dropletTex: THREE.CanvasTexture;
-  private wakeTex: THREE.CanvasTexture;
+  private contactShadowTex!: THREE.CanvasTexture;
+  private barrierTex!: THREE.CanvasTexture;
+  private fanTex!: THREE.CanvasTexture;
+  private roosterTex!: THREE.CanvasTexture;
+  private dropletTex!: THREE.CanvasTexture;
+  private wakeTex!: THREE.CanvasTexture;
+  private chevRightTex: THREE.CanvasTexture | null = null;
+  private chevLeftTex: THREE.CanvasTexture | null = null;
   private asphaltMaps: AsphaltPBRMaps | null = null;
   private grassMaps: { albedoMap: THREE.CanvasTexture; normalMap: THREE.CanvasTexture; dispose: () => void } | null = null;
   private barkMaps: { albedoMap: THREE.CanvasTexture; normalMap: THREE.CanvasTexture; dispose: () => void } | null = null;
@@ -157,10 +176,12 @@ export class SkateGameEngine {
   private treeProtos: TreePrototype[] = [];
   private shrubGeo: THREE.BufferGeometry | null = null;
   private maxAnisotropy = 1;
+  private tabHidden = false;
+  private engineStarted = false;
 
   // Characters
-  private playerRig: SkaterRig;
-  private rivalRig: SkaterRig;
+  private playerRig!: SkaterRig;
+  private rivalRig!: SkaterRig;
 
   // Dynamic entities
   private hazardMeshes = new Map<number, THREE.Group>();
@@ -292,14 +313,155 @@ export class SkateGameEngine {
   private _fxQuat = new THREE.Quaternion();
   private _xAxis = new THREE.Vector3(1, 0, 0);
   private _yAxis = new THREE.Vector3(0, 1, 0);
+  private _camDesired = new THREE.Vector3();
+  private _camLookTmp = new THREE.Vector3();
+  private _shTarget = new THREE.Vector3();
+  private _shRight = new THREE.Vector3();
+  private _shUp = new THREE.Vector3();
+  private _tmpQuat = new THREE.Quaternion();
+  private _tmpScale = new THREE.Vector3();
+  private _tmpEuler = new THREE.Euler();
+  private _tmpColor = new THREE.Color();
 
-  constructor(container: HTMLElement, onHudUpdate: (snap: HudSnapshot) => void) {
+  public static async createAsync(
+    container: HTMLElement,
+    onHudUpdate: (snap: HudSnapshot) => void,
+    onProgress?: LoadProgressCallback
+  ): Promise<SkateGameEngine> {
+    const engine = new SkateGameEngine(container, onHudUpdate, true);
+    const report = (pct: number, label: string) => {
+      if (onProgress && !engine.disposed) onProgress(Math.round(pct), label);
+    };
+
+    // Stage 0–15%: Renderer, tone mapping, lighting, shadow rig & smart mirror RT
+    report(4, 'Initializing WebGL renderer...');
+    await nextFrame();
+    if (engine.disposed) return engine;
+    engine.initRendererAndLights();
+    report(15, 'Lighting & shadow rig ready');
+    await nextFrame();
+    if (engine.disposed) return engine;
+
+    // Stage 15–35%: Generate & cache all high-res procedural PBR textures
+    report(20, 'Painting wet asphalt & terrain textures...');
+    await nextFrame();
+    if (engine.disposed) return engine;
+    engine.initCoreTextures();
+    report(28, 'Caching foliage & vehicle textures...');
+    await nextFrame();
+    if (engine.disposed) return engine;
+    engine.initWorldTextures();
+    preloadVehicleAssets(engine.maxAnisotropy);
+    report(35, 'Textures cached at max clarity');
+    await nextFrame();
+    if (engine.disposed) return engine;
+
+    // Stage 35–55%: Track spline, wet-road puddle shader, sky dome, clouds, ocean & mountains
+    report(40, 'Sculpting coastal road & sky dome...');
+    await nextFrame();
+    if (engine.disposed) return engine;
+    engine.setupSkyAndOcean();
+    engine.scene.add(engine.worldGroup);
+    engine.trackId = 'coastal';
+    const pal = TRACK_PALETTES[engine.trackId];
+    engine.track = buildTrack(engine.trackId);
+    engine.applyTrackPalette(pal);
+    engine.clearWorldGroup();
+    engine.buildRoadAndTerrain(pal);
+    report(55, 'Wet road & clouds built');
+    await nextFrame();
+    if (engine.disposed) return engine;
+
+    // Stage 55–75%: Instanced pine forest, shrubs, guardrail, utility poles, power lines, signs & Torii gate
+    report(62, 'Planting coastal pines & props...');
+    await nextFrame();
+    if (engine.disposed) return engine;
+    engine.buildRoadsideProps(pal);
+    report(75, 'Guardrail, wires & Torii placed');
+    await nextFrame();
+    if (engine.disposed) return engine;
+
+    // Stage 75–90%: Characters, skateboards, traffic pool, instanced cones/barriers & spray particles
+    report(80, 'Rigging skaters & retro vehicles...');
+    await nextFrame();
+    if (engine.disposed) return engine;
+    engine.initCharactersAndSpray(pal);
+    engine.buildHazards();
+    engine.spawnTraffic();
+    engine.resetRunState();
+    engine.positionActors(0.016);
+    engine.snapCameraToStart();
+    report(90, 'World & characters ready');
+    await nextFrame();
+    if (engine.disposed) return engine;
+
+    // Stage 90–98%: Shader pre-compilation & 2 hidden warm-up render frames (including planar reflection pass!)
+    report(93, 'Compiling shaders & reflections...');
+    await nextFrame();
+    if (engine.disposed) return engine;
+    if (!engine.isSoftwareGl) {
+      engine.renderer.compile(engine.scene, engine.camera);
+    }
+    engine.updateUniformsAndShadow();
+    engine.renderMirrorReflection();
+    engine.renderer.render(engine.scene, engine.camera);
+    report(96, 'Warming mirror render target...');
+    await nextFrame();
+    if (engine.disposed) return engine;
+    engine.renderMirrorReflection();
+    engine.renderer.render(engine.scene, engine.camera);
+    report(98, 'Shaders warmed up');
+    await nextFrame();
+    if (engine.disposed) return engine;
+
+    // Stage 98–100%: Audio synth ready (unlocks on click), bind events & kick off live scenic loop
+    engine.bindEvents();
+    engine.emitHud(true);
+    engine.lastFrameTs = performance.now();
+    engine.engineStarted = true;
+    report(100, 'Ready to ride');
+    engine.scheduleNextFrame();
+    return engine;
+  }
+
+  constructor(container: HTMLElement, onHudUpdate: (snap: HudSnapshot) => void, deferInit = false) {
     this.container = container;
     this.onHudUpdate = onHudUpdate;
-
     this.isSoftwareGl = detectSoftwareGl();
-    const w = Math.max(320, container.clientWidth || window.innerWidth);
-    const h = Math.max(240, container.clientHeight || window.innerHeight);
+
+    if (!deferInit) {
+      this.initRendererAndLights();
+      this.initCoreTextures();
+      this.initWorldTextures();
+      preloadVehicleAssets(this.maxAnisotropy);
+      this.setupSkyAndOcean();
+      this.scene.add(this.worldGroup);
+      this.initCharactersAndSpray(TRACK_PALETTES[this.trackId]);
+      this.loadTrack('coastal');
+      this.bindEvents();
+      if (!this.isSoftwareGl) {
+        this.renderer.compile(this.scene, this.camera);
+      }
+      this.emitHud(true);
+      this.lastFrameTs = performance.now();
+      this.engineStarted = true;
+      this.scheduleNextFrame();
+    }
+  }
+
+  private getMirrorRTSize(): { w: number; h: number } {
+    if (this.isSoftwareGl) return { w: 640, h: 360 };
+    const bufW = Math.max(1, this.renderer.domElement.width);
+    const bufH = Math.max(1, this.renderer.domElement.height);
+    const aspect = bufW / bufH;
+    const rtW = Math.min(bufW, 1280);
+    const rtH = Math.max(1, Math.round(rtW / aspect));
+    return { w: rtW, h: rtH };
+  }
+
+  private initRendererAndLights(): void {
+    const w = Math.max(320, this.container.clientWidth || window.innerWidth);
+    const h = Math.max(240, this.container.clientHeight || window.innerHeight);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
@@ -308,31 +470,30 @@ export class SkateGameEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
-    // Crisp 4K retina DPR cap up to 2.5 on GPUs (1.0 on software WebGL for pacing)
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2.5));
+    // Smart DPR cap at 2.0 (crisp Retina/4K look without melting 3x-4x mobile displays)
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(w, h);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
-    container.appendChild(this.renderer.domElement);
+    this.container.appendChild(this.renderer.domElement);
 
     this.maxAnisotropy = this.renderer.capabilities.getMaxAnisotropy();
 
     this.scene = new THREE.Scene();
 
-    // Procedural studio environment map for crisp metallic trucks, rims & glass
+    // Procedural studio environment map for crisp metallic trucks, rims, clearcoat paint & glass
     this.pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = this.pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
 
     this.camera = new THREE.PerspectiveCamera(62, w / h, 0.5, 1800);
     this.mirrorCamera = new THREE.PerspectiveCamera(62, w / h, 0.5, 1800);
+    // Planar mirror renders ONLY hero sky-reflecting elements on REFLECT_LAYER (2x faster, same clarity!)
+    this.mirrorCamera.layers.set(REFLECT_LAYER);
 
-    // Full-clarity linear planar mirror RT (full drawing-buffer resolution on GPU, 640x360 on software GL)
-    // LinearFilter + generateMipmaps: false + linear NoColorSpace avoids double-gamma & mip artifacts
-    const rtW = this.isSoftwareGl ? 640 : Math.max(1, this.renderer.domElement.width);
-    const rtH = this.isSoftwareGl ? 360 : Math.max(1, this.renderer.domElement.height);
+    const { w: rtW, h: rtH } = this.getMirrorRTSize();
     this.mirrorRT = new THREE.WebGLRenderTarget(rtW, rtH, {
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
@@ -347,49 +508,97 @@ export class SkateGameEngine {
     this.mirrorRT.texture.wrapT = THREE.ClampToEdgeWrapping;
     this.mirrorRT.texture.generateMipmaps = false;
 
+    this.setupLighting();
+  }
+
+  private initCoreTextures(): void {
+    const aniso = Math.max(1, this.maxAnisotropy);
     this.contactShadowTex = createContactShadowTexture();
     this.barrierTex = createBarrierTexture();
-    this.barrierTex.anisotropy = Math.max(1, this.maxAnisotropy);
+    this.barrierTex.anisotropy = aniso;
     this.fanTex = createWaterFanTexture();
-    this.fanTex.anisotropy = Math.max(1, this.maxAnisotropy);
+    this.fanTex.anisotropy = aniso;
     this.roosterTex = createRoosterTailTexture();
-    this.roosterTex.anisotropy = Math.max(1, this.maxAnisotropy);
+    this.roosterTex.anisotropy = aniso;
     this.dropletTex = createDropletStreakTexture();
-    this.dropletTex.anisotropy = Math.max(1, this.maxAnisotropy);
+    this.dropletTex.anisotropy = aniso;
     this.wakeTex = createWakeFoamTexture();
-    this.wakeTex.anisotropy = Math.max(1, this.maxAnisotropy);
+    this.wakeTex.anisotropy = aniso;
+  }
 
-    this.setupLighting();
-    this.setupSkyAndOcean();
-    this.scene.add(this.worldGroup);
+  private initWorldTextures(): void {
+    const aniso = Math.max(1, this.maxAnisotropy);
+    if (!this.grassMaps) this.grassMaps = createGrassTerrainMaps(aniso);
+    if (!this.curbTex) this.curbTex = createCurbTexture(aniso);
+    if (!this.barkMaps) this.barkMaps = createBarkMaps(aniso);
+    if (!this.foliageTex) this.foliageTex = createFoliageClusterTexture(aniso);
+    if (!this.chevRightTex) {
+      this.chevRightTex = createChevronTexture(true);
+      this.chevRightTex.anisotropy = aniso;
+    }
+    if (!this.chevLeftTex) {
+      this.chevLeftTex = createChevronTexture(false);
+      this.chevLeftTex.anisotropy = aniso;
+    }
+    if (this.treeProtos.length === 0) this.treeProtos = buildCoastalPinePrototypes();
+    if (!this.shrubGeo) this.shrubGeo = buildHillsideShrubGeometry();
+  }
 
-    const initPal = TRACK_PALETTES[this.trackId];
+  private initCharactersAndSpray(pal: (typeof TRACK_PALETTES)[TrackId]): void {
     this.playerRig = createSkaterRig({
       isRival: false,
       shadowTex: this.contactShadowTex,
-      palette: initPal,
+      palette: pal,
       maxAnisotropy: this.maxAnisotropy,
     });
     this.rivalRig = createSkaterRig({
       isRival: true,
       shadowTex: this.contactShadowTex,
-      palette: initPal,
+      palette: pal,
       maxAnisotropy: this.maxAnisotropy,
     });
+    // Reflect both skaters & skateboards cleanly (skip flat contact shadows!)
+    enableReflectLayer(this.playerRig.root, new Set([this.playerRig.shadow]));
+    enableReflectLayer(this.rivalRig.root, new Set([this.rivalRig.shadow]));
     this.scene.add(this.playerRig.root);
     this.scene.add(this.rivalRig.root);
 
     this.setupSprayParticles();
-    this.loadTrack('coastal');
-    this.bindEvents();
+    if (this.fanLeftMat) this.fanLeftMat.uniforms.uSunColor.value.set(pal.sunColor);
+    if (this.fanRightMat) this.fanRightMat.uniforms.uSunColor.value.set(pal.sunColor);
+    if (this.fanFrontLeftMat) this.fanFrontLeftMat.uniforms.uSunColor.value.set(pal.sunColor);
+    if (this.fanFrontRightMat) this.fanFrontRightMat.uniforms.uSunColor.value.set(pal.sunColor);
+    if (this.roosterMat) this.roosterMat.uniforms.uSunColor.value.set(pal.sunColor);
+  }
 
-    if (!this.isSoftwareGl) {
-      this.renderer.compile(this.scene, this.camera);
-    }
+  private applyTrackPalette(pal: (typeof TRACK_PALETTES)[TrackId]): void {
+    this.scene.fog = new THREE.FogExp2(pal.fogColor, pal.fogDensity);
+    this.renderer.toneMappingExposure = pal.exposure;
 
-    this.emitHud(true);
-    this.lastFrameTs = performance.now();
-    this.scheduleNextFrame();
+    this._sunDir.set(pal.sunDir[0], pal.sunDir[1], pal.sunDir[2]).normalize();
+    this.skyMat.uniforms.uZenith.value.set(pal.skyZenith);
+    this.skyMat.uniforms.uMid.value.set(pal.skyMid);
+    this.skyMat.uniforms.uHorizon.value.set(pal.skyHorizon);
+    this.skyMat.uniforms.uSunColor.value.set(pal.sunColor);
+    this.skyMat.uniforms.uSunDir.value.copy(this._sunDir);
+    this.skyMat.uniforms.uCloudBright.value.set(pal.cloudBright);
+    this.skyMat.uniforms.uCloudShadow.value.set(pal.cloudShadow);
+    this.skyMat.uniforms.uCloudRim.value.set(pal.cloudRim);
+
+    this.oceanMat.uniforms.uDeep.value.set(pal.oceanDeep);
+    this.oceanMat.uniforms.uShallow.value.set(pal.oceanShallow);
+    this.oceanMat.uniforms.uFoam.value.set(pal.oceanFoam);
+    this.oceanMat.uniforms.uFogColor.value.set(pal.fogColor);
+    this.oceanMat.uniforms.uSunColor.value.set(pal.sunColor);
+    this.oceanMat.uniforms.uSunDir.value.copy(this._sunDir);
+
+    this.hemiLight.color.set(pal.hemiSkyColor);
+    this.hemiLight.groundColor.set(pal.hemiGroundColor);
+    this.hemiLight.intensity = pal.hemiIntensity;
+    this.keyLight.color.set(pal.keyLightColor);
+    this.keyLight.intensity = pal.keyLightIntensity;
+    if (this.playerRig) this.playerRig.updatePalette(pal);
+    if (this.rivalRig) this.rivalRig.updatePalette(pal);
   }
 
   private setupLighting(): void {
@@ -401,8 +610,8 @@ export class SkateGameEngine {
     this.keyLight.castShadow = !this.isSoftwareGl;
     this.keyLight.shadow.mapSize.set(2048, 2048);
     this.keyLight.shadow.camera.near = 2;
-    this.keyLight.shadow.camera.far = 140;
-    const d = 30;
+    this.keyLight.shadow.camera.far = 150;
+    const d = 35;
     this.keyLight.shadow.camera.left = -d;
     this.keyLight.shadow.camera.right = d;
     this.keyLight.shadow.camera.top = d;
@@ -419,6 +628,7 @@ export class SkateGameEngine {
     this.skyMat = createSkyMaterial(pal);
     this.skyMesh = new THREE.Mesh(new THREE.SphereGeometry(1650, 64, 40), this.skyMat);
     this.skyMesh.renderOrder = -100;
+    this.skyMesh.layers.enable(REFLECT_LAYER);
     this.scene.add(this.skyMesh);
 
     this.oceanMat = createOceanMaterial(pal);
@@ -598,35 +808,7 @@ export class SkateGameEngine {
     this.trackId = id;
     const pal = TRACK_PALETTES[id];
     this.track = buildTrack(id);
-
-    // Update sky, ocean, fog, lights & exposure
-    this.scene.fog = new THREE.FogExp2(pal.fogColor, pal.fogDensity);
-    this.renderer.toneMappingExposure = pal.exposure;
-
-    const sunDir = new THREE.Vector3(...pal.sunDir).normalize();
-    this.skyMat.uniforms.uZenith.value.set(pal.skyZenith);
-    this.skyMat.uniforms.uMid.value.set(pal.skyMid);
-    this.skyMat.uniforms.uHorizon.value.set(pal.skyHorizon);
-    this.skyMat.uniforms.uSunColor.value.set(pal.sunColor);
-    this.skyMat.uniforms.uSunDir.value.copy(sunDir);
-    this.skyMat.uniforms.uCloudBright.value.set(pal.cloudBright);
-    this.skyMat.uniforms.uCloudShadow.value.set(pal.cloudShadow);
-    this.skyMat.uniforms.uCloudRim.value.set(pal.cloudRim);
-
-    this.oceanMat.uniforms.uDeep.value.set(pal.oceanDeep);
-    this.oceanMat.uniforms.uShallow.value.set(pal.oceanShallow);
-    this.oceanMat.uniforms.uFoam.value.set(pal.oceanFoam);
-    this.oceanMat.uniforms.uFogColor.value.set(pal.fogColor);
-    this.oceanMat.uniforms.uSunColor.value.set(pal.sunColor);
-    this.oceanMat.uniforms.uSunDir.value.copy(sunDir);
-
-    this.hemiLight.color.set(pal.hemiSkyColor);
-    this.hemiLight.groundColor.set(pal.hemiGroundColor);
-    this.hemiLight.intensity = pal.hemiIntensity;
-    this.keyLight.color.set(pal.keyLightColor);
-    this.keyLight.intensity = pal.keyLightIntensity;
-    this.playerRig.updatePalette(pal);
-    this.rivalRig.updatePalette(pal);
+    this.applyTrackPalette(pal);
 
     this.clearWorldGroup();
     this.buildRoadAndTerrain(pal);
@@ -635,6 +817,7 @@ export class SkateGameEngine {
     this.spawnTraffic();
 
     this.resetRunState();
+    this.positionActors(0.016);
     this.snapCameraToStart();
   }
 
@@ -900,7 +1083,9 @@ export class SkateGameEngine {
       },
     ];
     for (const r of ranges) {
-      this.worldGroup.add(new THREE.Mesh(r.geo, r.mat));
+      const m = new THREE.Mesh(r.geo, r.mat);
+      m.layers.enable(REFLECT_LAYER);
+      this.worldGroup.add(m);
     }
 
     // 4. Grand Vermilion-Red Torii Gate Finish Line
@@ -910,6 +1095,7 @@ export class SkateGameEngine {
     torii.position.copy(this._pos);
     const yaw = Math.atan2(-this._tan.x, -this._tan.z);
     torii.rotation.y = yaw;
+    enableReflectLayer(torii);
     this.worldGroup.add(torii);
 
     // Subtle checkered/painted finish bar across asphalt right under Torii gate
@@ -957,8 +1143,9 @@ export class SkateGameEngine {
     });
     const railGeo = buildCorrugatedGuardrailGeometry(railPts, 240);
     const cleanRail = new THREE.Mesh(railGeo, railMat);
-    cleanRail.castShadow = true;
+    cleanRail.castShadow = !this.isSoftwareGl;
     cleanRail.receiveShadow = true;
+    cleanRail.layers.enable(REFLECT_LAYER);
     this.worldGroup.add(cleanRail);
 
     // Guardrail steel posts & bright white reflector tabs (InstancedMesh)
@@ -968,7 +1155,7 @@ export class SkateGameEngine {
     const reflMat = new THREE.MeshBasicMaterial({ color: 0xf8fbff });
     const reflGeo = new THREE.BoxGeometry(0.06, 0.14, 0.04);
     const reflInst = new THREE.InstancedMesh(reflGeo, reflMat, Math.ceil(postCount / 2));
-    const dummy = new THREE.Object3D();
+    const dummy = this._dummy;
     let reflIdx = 0;
     for (let i = 0; i < postCount; i++) {
       const s = i * 6;
@@ -996,18 +1183,21 @@ export class SkateGameEngine {
     }
     postInst.instanceMatrix.needsUpdate = true;
     postInst.computeBoundingSphere();
+    postInst.layers.enable(REFLECT_LAYER);
     reflInst.instanceMatrix.needsUpdate = true;
     reflInst.computeBoundingSphere();
     this.worldGroup.add(postInst);
     this.worldGroup.add(reflInst);
 
-    // 2. Slender Japanese utility poles with crossbars, white ceramic insulators & smooth sagging catenary lines
+    // 2. BATCHED Instanced Japanese utility poles + SINGLE LineSegments power lines (~300 draw calls -> 6!)
     const poleMat = new THREE.MeshStandardMaterial({ color: 0x3b3532, roughness: 0.88 });
     const insMat = new THREE.MeshStandardMaterial({ color: 0xf4f7fa, roughness: 0.18, metalness: 0.12 });
+    const drumMat = new THREE.MeshStandardMaterial({ color: 0x5c646d, roughness: 0.52, metalness: 0.38 });
     const wireMat = new THREE.LineBasicMaterial({ color: 0x1b212a, transparent: true, opacity: 0.82 });
     const wireOffsets = [-1.15, 0.0, 1.15];
     const poleTops: THREE.Vector3[][] = [[], [], []];
 
+    const polePositions: Array<{ px: number; py: number; pz: number; yaw: number; rx: number; rz: number; fx: number; fz: number }> = [];
     const poleSpacing = 48;
     for (let s = 18; s < tr.totalLength - 35; s += poleSpacing) {
       tr.getFrameAtS(s, this._pos, this._tan, this._right);
@@ -1015,126 +1205,180 @@ export class SkateGameEngine {
       const py = this._pos.y;
       const pz = this._pos.z + this._right.z * (hw + 1.45);
       const yaw = Math.atan2(-this._tan.x, -this._tan.z);
-
-      const poleGroup = new THREE.Group();
-      poleGroup.position.set(px, py, pz);
-      poleGroup.rotation.y = yaw;
-
-      const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.10, 0.16, 10.6, 10), poleMat);
-      mast.position.y = 5.2;
-      mast.castShadow = true;
-      poleGroup.add(mast);
-
-      const arm1 = new THREE.Mesh(new THREE.BoxGeometry(2.75, 0.12, 0.12), poleMat);
-      arm1.position.y = 9.45;
-      poleGroup.add(arm1);
-
-      const arm2 = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.1, 0.1), poleMat);
-      arm2.position.y = 8.45;
-      poleGroup.add(arm2);
-
-      // Ceramic pin insulators mounted on top of the upper crossbar
-      for (const wo of wireOffsets) {
-        const ins = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.075, 0.16, 8), insMat);
-        ins.position.set(wo, 9.58, 0);
-        poleGroup.add(ins);
-      }
-
-      // Pole transformer drum
-      const drum = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.24, 0.24, 0.72, 10),
-        new THREE.MeshStandardMaterial({ color: 0x5c646d, roughness: 0.52, metalness: 0.38 })
-      );
-      drum.position.set(-0.32, 7.6, 0);
-      poleGroup.add(drum);
-
-      this.worldGroup.add(poleGroup);
-
-      // Record catenary anchor points on the ceramic insulators
+      polePositions.push({ px, py, pz, yaw, rx: this._right.x, rz: this._right.z, fx: this._tan.x, fz: this._tan.z });
       wireOffsets.forEach((wo, wi) => {
-        poleTops[wi].push(
-          new THREE.Vector3(
-            px + this._right.x * wo,
-            py + 9.64,
-            pz + this._right.z * wo
-          )
-        );
+        poleTops[wi].push(new THREE.Vector3(px + this._right.x * wo, py + 9.64, pz + this._right.z * wo));
       });
     }
 
-    // Build smooth 20-segment sagging catenary black power lines between consecutive poles
+    const pN = polePositions.length;
+    if (pN > 0) {
+      const mastInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.10, 0.16, 10.6, 10), poleMat, pN);
+      const arm1Inst = new THREE.InstancedMesh(new THREE.BoxGeometry(2.75, 0.12, 0.12), poleMat, pN);
+      const arm2Inst = new THREE.InstancedMesh(new THREE.BoxGeometry(2.2, 0.1, 0.1), poleMat, pN);
+      const drumInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.24, 0.24, 0.72, 10), drumMat, pN);
+      const insInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.055, 0.075, 0.16, 8), insMat, pN * 3);
+      mastInst.castShadow = !this.isSoftwareGl;
+
+      let insIdx = 0;
+      for (let i = 0; i < pN; i++) {
+        const p = polePositions[i];
+        dummy.rotation.set(0, p.yaw, 0);
+        dummy.scale.set(1, 1, 1);
+
+        dummy.position.set(p.px, p.py + 5.2, p.pz);
+        dummy.updateMatrix();
+        mastInst.setMatrixAt(i, dummy.matrix);
+
+        dummy.position.set(p.px, p.py + 9.45, p.pz);
+        dummy.updateMatrix();
+        arm1Inst.setMatrixAt(i, dummy.matrix);
+
+        dummy.position.set(p.px, p.py + 8.45, p.pz);
+        dummy.updateMatrix();
+        arm2Inst.setMatrixAt(i, dummy.matrix);
+
+        dummy.position.set(p.px - p.rx * 0.32, p.py + 7.6, p.pz - p.rz * 0.32);
+        dummy.updateMatrix();
+        drumInst.setMatrixAt(i, dummy.matrix);
+
+        for (const wo of wireOffsets) {
+          dummy.position.set(p.px + p.rx * wo, p.py + 9.58, p.pz + p.rz * wo);
+          dummy.updateMatrix();
+          insInst.setMatrixAt(insIdx++, dummy.matrix);
+        }
+      }
+      for (const inst of [mastInst, arm1Inst, arm2Inst, drumInst, insInst]) {
+        inst.instanceMatrix.needsUpdate = true;
+        inst.computeBoundingSphere();
+        inst.layers.enable(REFLECT_LAYER);
+        this.worldGroup.add(inst);
+      }
+    }
+
+    // Batch ALL sagging catenary power lines into ONE single LineSegments draw call!
+    const wireVerts: number[] = [];
+    const segPerSpan = 16;
+    const midPt = new THREE.Vector3();
     for (let wi = 0; wi < 3; wi++) {
       const anchors = poleTops[wi];
       for (let p = 0; p < anchors.length - 1; p++) {
         const a = anchors[p];
         const b = anchors[p + 1];
-        const mid = new THREE.Vector3().addVectors(a, b).multiplyScalar(0.5);
-        mid.y -= 1.15;
-        const cat = new THREE.QuadraticBezierCurve3(a, mid, b);
-        const wireGeo = new THREE.BufferGeometry().setFromPoints(cat.getPoints(20));
-        this.worldGroup.add(new THREE.Line(wireGeo, wireMat));
+        midPt.addVectors(a, b).multiplyScalar(0.5);
+        midPt.y -= 1.15;
+        const cat = new THREE.QuadraticBezierCurve3(a, midPt, b);
+        const pts = cat.getPoints(segPerSpan);
+        for (let k = 0; k < pts.length - 1; k++) {
+          wireVerts.push(pts[k].x, pts[k].y, pts[k].z, pts[k + 1].x, pts[k + 1].y, pts[k + 1].z);
+        }
       }
     }
+    if (wireVerts.length > 0) {
+      const wireGeo = new THREE.BufferGeometry();
+      wireGeo.setAttribute('position', new THREE.Float32BufferAttribute(wireVerts, 3));
+      const allWires = new THREE.LineSegments(wireGeo, wireMat);
+      allWires.layers.enable(REFLECT_LAYER);
+      this.worldGroup.add(allWires);
+    }
 
-    // 3. Crisp red-and-white roadside delineator posts
+    // 3. BATCHED Instanced red-and-white roadside delineator posts (~220 draw calls -> 2!)
     const delWhite = new THREE.MeshStandardMaterial({ color: 0xf4f6f9, roughness: 0.42 });
     const delRed = new THREE.MeshStandardMaterial({ color: 0xe63529, roughness: 0.36 });
     const delCount = Math.floor(tr.totalLength / 26);
+    const delBodies: THREE.Matrix4[] = [];
+    const delTips: THREE.Matrix4[] = [];
     for (let i = 0; i < delCount; i++) {
       const s = 14 + i * 26;
       if (s > tr.totalLength - 22) continue;
       tr.getFrameAtS(s, this._pos, this._tan, this._right);
       const yaw = Math.atan2(-this._tan.x, -this._tan.z);
       for (const side of [-1, 1]) {
-        const post = new THREE.Group();
-        post.position.set(
-          this._pos.x + this._right.x * side * (hw + 0.35),
-          this._pos.y,
-          this._pos.z + this._right.z * side * (hw + 0.35)
-        );
-        post.rotation.y = yaw;
-        const body = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.92, 0.08), delWhite);
-        body.position.y = 0.46;
-        post.add(body);
-        const tip = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.22, 0.09), delRed);
-        tip.position.y = 0.78;
-        post.add(tip);
-        this.worldGroup.add(post);
+        const dx = this._pos.x + this._right.x * side * (hw + 0.35);
+        const dz = this._pos.z + this._right.z * side * (hw + 0.35);
+        dummy.rotation.set(0, yaw, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.position.set(dx, this._pos.y + 0.46, dz);
+        dummy.updateMatrix();
+        delBodies.push(dummy.matrix.clone());
+        dummy.position.set(dx, this._pos.y + 0.78, dz);
+        dummy.updateMatrix();
+        delTips.push(dummy.matrix.clone());
       }
     }
+    if (delBodies.length > 0) {
+      const bodyInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.11, 0.92, 0.08), delWhite, delBodies.length);
+      const tipInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.12, 0.22, 0.09), delRed, delTips.length);
+      for (let i = 0; i < delBodies.length; i++) {
+        bodyInst.setMatrixAt(i, delBodies[i]);
+        tipInst.setMatrixAt(i, delTips[i]);
+      }
+      bodyInst.instanceMatrix.needsUpdate = true;
+      tipInst.instanceMatrix.needsUpdate = true;
+      bodyInst.computeBoundingSphere();
+      tipInst.computeBoundingSphere();
+      this.worldGroup.add(bodyInst);
+      this.worldGroup.add(tipInst);
+    }
 
-    // 4. Crisp 256x256 yellow-and-black chevron curve-warning signs (<<< / >>>)
-    const chevRightTex = createChevronTexture(true);
-    const chevLeftTex = createChevronTexture(false);
-    chevRightTex.anisotropy = Math.max(1, this.maxAnisotropy);
-    chevLeftTex.anisotropy = Math.max(1, this.maxAnisotropy);
-    const chevRightMat = new THREE.MeshStandardMaterial({ map: chevRightTex, roughness: 0.32 });
-    const chevLeftMat = new THREE.MeshStandardMaterial({ map: chevLeftTex, roughness: 0.32 });
+    // 4. BATCHED Instanced yellow-and-black chevron curve-warning signs (~70 draw calls -> 3!)
+    if (!this.chevRightTex) {
+      this.chevRightTex = createChevronTexture(true);
+      this.chevRightTex.anisotropy = Math.max(1, this.maxAnisotropy);
+    }
+    if (!this.chevLeftTex) {
+      this.chevLeftTex = createChevronTexture(false);
+      this.chevLeftTex.anisotropy = Math.max(1, this.maxAnisotropy);
+    }
+    const chevRightMat = new THREE.MeshStandardMaterial({ map: this.chevRightTex, roughness: 0.32 });
+    const chevLeftMat = new THREE.MeshStandardMaterial({ map: this.chevLeftTex, roughness: 0.32 });
     const signPoleMat = new THREE.MeshStandardMaterial({ color: 0x626b75, roughness: 0.56, metalness: 0.52 });
 
+    const signPoles: THREE.Matrix4[] = [];
+    const chevRightMats: THREE.Matrix4[] = [];
+    const chevLeftMats: THREE.Matrix4[] = [];
     for (let s = 45; s < tr.totalLength - 65; s += 20) {
       const curv = tr.getCurvatureAtS(s);
       if (Math.abs(curv) < 0.0052) continue;
       const turnRight = curv > 0;
       const side = turnRight ? -1 : 1;
       tr.getFrameAtS(s, this._pos, this._tan, this._right);
-      const sg = new THREE.Group();
-      sg.position.set(
-        this._pos.x + this._right.x * side * (hw + 1.05),
-        this._pos.y,
-        this._pos.z + this._right.z * side * (hw + 1.05)
-      );
-      sg.rotation.y = Math.atan2(-this._tan.x, -this._tan.z);
-      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.065, 2.0, 8), signPoleMat);
-      pole.position.y = 1.0;
-      sg.add(pole);
-      const plate = new THREE.Mesh(
-        new THREE.BoxGeometry(1.08, 1.08, 0.08),
-        turnRight ? chevRightMat : chevLeftMat
-      );
-      plate.position.y = 1.85;
-      sg.add(plate);
-      this.worldGroup.add(sg);
+      const sx = this._pos.x + this._right.x * side * (hw + 1.05);
+      const sz = this._pos.z + this._right.z * side * (hw + 1.05);
+      dummy.rotation.set(0, Math.atan2(-this._tan.x, -this._tan.z), 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.position.set(sx, this._pos.y + 1.0, sz);
+      dummy.updateMatrix();
+      signPoles.push(dummy.matrix.clone());
+      dummy.position.set(sx, this._pos.y + 1.85, sz);
+      dummy.updateMatrix();
+      if (turnRight) chevRightMats.push(dummy.matrix.clone());
+      else chevLeftMats.push(dummy.matrix.clone());
+    }
+    if (signPoles.length > 0) {
+      const spInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.055, 0.065, 2.0, 8), signPoleMat, signPoles.length);
+      for (let i = 0; i < signPoles.length; i++) spInst.setMatrixAt(i, signPoles[i]);
+      spInst.instanceMatrix.needsUpdate = true;
+      spInst.computeBoundingSphere();
+      spInst.layers.enable(REFLECT_LAYER);
+      this.worldGroup.add(spInst);
+    }
+    const chevPlateGeo = new THREE.BoxGeometry(1.08, 1.08, 0.08);
+    if (chevRightMats.length > 0) {
+      const crInst = new THREE.InstancedMesh(chevPlateGeo, chevRightMat, chevRightMats.length);
+      for (let i = 0; i < chevRightMats.length; i++) crInst.setMatrixAt(i, chevRightMats[i]);
+      crInst.instanceMatrix.needsUpdate = true;
+      crInst.computeBoundingSphere();
+      crInst.layers.enable(REFLECT_LAYER);
+      this.worldGroup.add(crInst);
+    }
+    if (chevLeftMats.length > 0) {
+      const clInst = new THREE.InstancedMesh(chevPlateGeo, chevLeftMat, chevLeftMats.length);
+      for (let i = 0; i < chevLeftMats.length; i++) clInst.setMatrixAt(i, chevLeftMats[i]);
+      clInst.instanceMatrix.needsUpdate = true;
+      clInst.computeBoundingSphere();
+      clInst.layers.enable(REFLECT_LAYER);
+      this.worldGroup.add(clInst);
     }
 
     // 5. Dense Instanced Japanese Coastal Pine & Cedar Forest (4 organic prototypes, ZERO cones/spheres!)
@@ -1309,6 +1553,8 @@ export class SkateGameEngine {
       if (cInst.instanceColor) cInst.instanceColor.needsUpdate = true;
       wInst.computeBoundingSphere();
       cInst.computeBoundingSphere();
+      wInst.layers.enable(REFLECT_LAYER);
+      cInst.layers.enable(REFLECT_LAYER);
       this.worldGroup.add(wInst);
       this.worldGroup.add(cInst);
     }
@@ -1345,37 +1591,103 @@ export class SkateGameEngine {
 
   private buildHazards(): void {
     const tr = this.track;
+    const coneMats: THREE.Matrix4[] = [];
+    const barrierMats: THREE.Matrix4[] = [];
+    const dummy = this._dummy;
+
     for (const h of tr.hazards) {
       h.cleared = false;
       h.hit = false;
-      const group = new THREE.Group();
 
       if (h.type === 'coneRow') {
         for (let i = 0; i < h.count; i++) {
           const cs = h.s + i * 1.65;
           tr.getFrameAtS(cs, this._pos, this._tan, this._right);
-          const cone = createConeMesh();
-          cone.position.set(
+          dummy.position.set(
             this._pos.x + this._right.x * h.lateral,
             this._pos.y,
             this._pos.z + this._right.z * h.lateral
           );
-          group.add(cone);
+          dummy.rotation.set(0, 0, 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          coneMats.push(dummy.matrix.clone());
         }
       } else {
         tr.getFrameAtS(h.s, this._pos, this._tan, this._right);
-        const barrier = createBarrierMesh(this.barrierTex);
-        barrier.position.set(
+        dummy.position.set(
           this._pos.x + this._right.x * h.lateral,
           this._pos.y,
           this._pos.z + this._right.z * h.lateral
         );
-        barrier.rotation.y = Math.atan2(-this._tan.x, -this._tan.z);
-        group.add(barrier);
+        dummy.rotation.set(0, Math.atan2(-this._tan.x, -this._tan.z), 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        barrierMats.push(dummy.matrix.clone());
       }
+    }
 
-      this.hazardMeshes.set(h.id, group);
-      this.worldGroup.add(group);
+    // Batch ALL traffic cones into 3 InstancedMeshes!
+    if (coneMats.length > 0) {
+      const orangeMat = new THREE.MeshStandardMaterial({ color: 0xff5e1a, roughness: 0.42, metalness: 0.05 });
+      const whiteMat = new THREE.MeshStandardMaterial({ color: 0xf8f9fc, roughness: 0.35, metalness: 0.05 });
+      const baseGeo = new THREE.BoxGeometry(0.46, 0.06, 0.46).translate(0, 0.03, 0);
+      const coneGeo = new THREE.ConeGeometry(0.18, 0.68, 12).translate(0, 0.38, 0);
+      const stripeGeo = new THREE.CylinderGeometry(0.088, 0.125, 0.16, 12).translate(0, 0.44, 0);
+
+      const baseInst = new THREE.InstancedMesh(baseGeo, orangeMat, coneMats.length);
+      const coneInst = new THREE.InstancedMesh(coneGeo, orangeMat, coneMats.length);
+      const stripeInst = new THREE.InstancedMesh(stripeGeo, whiteMat, coneMats.length);
+      coneInst.castShadow = !this.isSoftwareGl;
+      for (let i = 0; i < coneMats.length; i++) {
+        baseInst.setMatrixAt(i, coneMats[i]);
+        coneInst.setMatrixAt(i, coneMats[i]);
+        stripeInst.setMatrixAt(i, coneMats[i]);
+      }
+      for (const inst of [baseInst, coneInst, stripeInst]) {
+        inst.instanceMatrix.needsUpdate = true;
+        inst.computeBoundingSphere();
+        this.worldGroup.add(inst);
+      }
+    }
+
+    // Batch ALL road barriers into 3 InstancedMeshes!
+    if (barrierMats.length > 0) {
+      const frameMat = new THREE.MeshStandardMaterial({ color: 0xd9dce2, roughness: 0.5, metalness: 0.4 });
+      const boardMat = new THREE.MeshStandardMaterial({ map: this.barrierTex, roughness: 0.45, metalness: 0.05 });
+      const legGeo = new THREE.BoxGeometry(0.08, 1.02, 0.08);
+      const boardGeo = new THREE.BoxGeometry(2.28, 0.46, 0.11).translate(0, 0.72, 0);
+
+      const legInst = new THREE.InstancedMesh(legGeo, frameMat, barrierMats.length * 4);
+      const boardInst = new THREE.InstancedMesh(boardGeo, boardMat, barrierMats.length);
+      boardInst.castShadow = !this.isSoftwareGl;
+      boardInst.layers.enable(REFLECT_LAYER);
+
+      const localMat = new THREE.Matrix4();
+      const legOffsets: Array<[number, number, number]> = [
+        [-0.92, -0.18, 0.24],
+        [-0.92, 0.18, -0.24],
+        [0.92, -0.18, 0.24],
+        [0.92, 0.18, -0.24],
+      ];
+      let li = 0;
+      for (let i = 0; i < barrierMats.length; i++) {
+        boardInst.setMatrixAt(i, barrierMats[i]);
+        for (const [lx, lz, rx] of legOffsets) {
+          dummy.position.set(lx, 0.48, lz);
+          dummy.rotation.set(rx, 0, 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          localMat.multiplyMatrices(barrierMats[i], dummy.matrix);
+          legInst.setMatrixAt(li++, localMat);
+        }
+      }
+      legInst.instanceMatrix.needsUpdate = true;
+      boardInst.instanceMatrix.needsUpdate = true;
+      legInst.computeBoundingSphere();
+      boardInst.computeBoundingSphere();
+      this.worldGroup.add(legInst);
+      this.worldGroup.add(boardInst);
     }
   }
 
@@ -1386,7 +1698,7 @@ export class SkateGameEngine {
     for (let s = 145; s < total - 90; s += 112) {
       const kind = kinds[idx % kinds.length];
       idx++;
-      const built = createRetroVehicle(kind);
+      const built = createRetroVehicle(kind, this.maxAnisotropy);
       // Oncoming vehicles drive up the LEFT lane (or occasionally right shoulder for excitement!)
       const onLeft = idx % 4 !== 0;
       const lateral = onLeft ? -2.45 : 2.35;
@@ -1397,7 +1709,7 @@ export class SkateGameEngine {
         new THREE.MeshBasicMaterial({
           map: this.contactShadowTex,
           transparent: true,
-          opacity: 0.45,
+          opacity: 0.56,
           depthWrite: false,
           polygonOffset: true,
           polygonOffsetFactor: -1,
@@ -1409,10 +1721,15 @@ export class SkateGameEngine {
       shadow.renderOrder = 1;
       built.group.add(shadow);
 
+      // Reflect vehicle chassis/wheels cleanly in puddles (skip flat contact shadow!)
+      enableReflectLayer(built.group, new Set([shadow]));
+
       this.worldGroup.add(built.group);
       this.traffic.push({
         group: built.group,
         wheels: built.wheels,
+        wheelRadius: built.wheelRadius,
+        shadow,
         s,
         lateral,
         speed,
@@ -1670,8 +1987,9 @@ export class SkateGameEngine {
       // Oncoming car faces opposite to road tangent (coming uphill toward the player!)
       const yaw = Math.atan2(this._rTan.x, this._rTan.z);
       car.group.rotation.set(0, yaw, 0);
+      const safeDt = Math.min(Math.max(dt, 0), 0.05);
       for (const w of car.wheels) {
-        w.rotation.x -= (car.speed * dt) / 0.34;
+        w.rotation.x -= (car.speed * safeDt) / car.wheelRadius;
       }
     }
   }
@@ -2191,20 +2509,22 @@ export class SkateGameEngine {
     if (this.phase === 'title') {
       // Sweeping atmospheric establishing shot behind & slightly right of the poised skater overlooking ocean + clouds!
       const sway = Math.sin(this.totalElapsed * 0.28) * 1.4;
-      const desired = this._pos
-        .clone()
+      this._camDesired
+        .copy(this._pos)
         .addScaledVector(this._tan, -5.6)
         .addScaledVector(this._right, -0.8 + sway);
-      desired.y += 2.1 + Math.sin(this.totalElapsed * 0.35) * 0.16;
-      const look = this._pos.clone().addScaledVector(this._tan, 24).addScaledVector(this._right, 3.2);
-      look.y += 1.4;
-      this.camPos.lerp(desired, Math.min(1, dt * 3));
-      this.camLook.lerp(look, Math.min(1, dt * 3));
+      this._camDesired.y += 2.1 + Math.sin(this.totalElapsed * 0.35) * 0.16;
+      this._camLookTmp.copy(this._pos).addScaledVector(this._tan, 24).addScaledVector(this._right, 3.2);
+      this._camLookTmp.y += 1.4;
+      this.camPos.lerp(this._camDesired, Math.min(1, dt * 3));
+      this.camLook.lerp(this._camLookTmp, Math.min(1, dt * 3));
       this.camera.position.copy(this.camPos);
       this.camera.lookAt(this.camLook);
       this.camFov = THREE.MathUtils.damp(this.camFov, 58, 4, dt);
-      this.camera.fov = this.camFov;
-      this.camera.updateProjectionMatrix();
+      if (Math.abs(this.camera.fov - this.camFov) > 0.05) {
+        this.camera.fov = this.camFov;
+        this.camera.updateProjectionMatrix();
+      }
       return;
     }
 
@@ -2222,16 +2542,18 @@ export class SkateGameEngine {
 
       const angle = Math.atan2(this._tan.x, this._tan.z) + 0.55 + Math.sin(this.victoryOrbitAngle) * 0.72;
       const dist = 5.4;
-      const desired = new THREE.Vector3(px + Math.sin(angle) * dist, py + 1.55, pz + Math.cos(angle) * dist);
-      const look = new THREE.Vector3(px, py + 1.12, pz);
+      this._camDesired.set(px + Math.sin(angle) * dist, py + 1.55, pz + Math.cos(angle) * dist);
+      this._camLookTmp.set(px, py + 1.12, pz);
 
-      this.camPos.lerp(desired, Math.min(1, dt * 2.8));
-      this.camLook.lerp(look, Math.min(1, dt * 3.5));
+      this.camPos.lerp(this._camDesired, Math.min(1, dt * 2.8));
+      this.camLook.lerp(this._camLookTmp, Math.min(1, dt * 3.5));
       this.camera.position.copy(this.camPos);
       this.camera.lookAt(this.camLook);
       this.camFov = THREE.MathUtils.damp(this.camFov, 56, 3, dt);
-      this.camera.fov = this.camFov;
-      this.camera.updateProjectionMatrix();
+      if (Math.abs(this.camera.fov - this.camFov) > 0.05) {
+        this.camera.fov = this.camFov;
+        this.camera.updateProjectionMatrix();
+      }
       return;
     }
 
@@ -2363,6 +2685,8 @@ export class SkateGameEngine {
     this.wakeInst.visible = false;
     this.playerRig.shadow.visible = false;
     this.rivalRig.shadow.visible = false;
+    const prevCarShadowVis = this.traffic.map((c) => c.shadow.visible);
+    for (const c of this.traffic) c.shadow.visible = false;
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.clippingPlanes = [this.mirrorClipPlane];
 
@@ -2382,6 +2706,9 @@ export class SkateGameEngine {
       this.wakeInst.visible = prevWakeVis;
       this.playerRig.shadow.visible = prevPShadowVis;
       this.rivalRig.shadow.visible = prevRShadowVis;
+      for (let i = 0; i < this.traffic.length; i++) {
+        this.traffic[i].shadow.visible = prevCarShadowVis[i];
+      }
     }
   }
 
@@ -2425,8 +2752,57 @@ export class SkateGameEngine {
     return this.track.minimapPoints;
   }
 
+  private updateUniformsAndShadow(): void {
+    // Texel-snapped tight ±35m DirectionalLight shadow camera centered on player (zero shadow shimmering!)
+    const sd = TRACK_PALETTES[this.trackId].sunDir;
+    this._sunDir.set(sd[0], sd[1], sd[2]).normalize();
+    const pPos = this.playerRig.root.position;
+    if (!this.isSoftwareGl && this.keyLight.castShadow) {
+      const frustumWorldWidth = 70; // ±35m
+      const texelSize = frustumWorldWidth / 2048;
+      this._shRight.crossVectors(this._up, this._sunDir);
+      if (this._shRight.lengthSq() < 1e-6) this._shRight.set(1, 0, 0);
+      else this._shRight.normalize();
+      this._shUp.crossVectors(this._sunDir, this._shRight).normalize();
+
+      const rx = Math.round(pPos.dot(this._shRight) / texelSize) * texelSize;
+      const ry = Math.round(pPos.dot(this._shUp) / texelSize) * texelSize;
+      const rz = pPos.dot(this._sunDir);
+      this._shTarget
+        .set(0, 0, 0)
+        .addScaledVector(this._shRight, rx)
+        .addScaledVector(this._shUp, ry)
+        .addScaledVector(this._sunDir, rz);
+      this.keyLight.target.position.copy(this._shTarget);
+      this.keyLight.position.copy(this._shTarget).addScaledVector(this._sunDir, 62);
+    } else {
+      this.keyLight.target.position.copy(pPos);
+      this.keyLight.position.copy(pPos).addScaledVector(this._sunDir, 62);
+    }
+
+    // Keep sky dome centered on camera
+    this.skyMesh.position.copy(this.camera.position);
+
+    // Update shader uniforms (pass player forward tangent for V-wake shear inside mirror puddles)
+    this.track.getFrameAtS(Math.min(this.playerS, this.track.totalLength), this._pos, this._tan, this._right);
+    this.skyMat.uniforms.uTime.value = this.totalElapsed;
+    this.oceanMat.uniforms.uTime.value = this.totalElapsed;
+    this.wetRoadMat.uniforms.uTime.value = this.totalElapsed;
+    this.wetRoadMat.uniforms.uPlayerPos.value.copy(pPos);
+    this.wetRoadMat.uniforms.uPlayerFwd.value.copy(this._tan);
+    this.wetRoadMat.uniforms.uPlayerInPuddle.value = this.inPuddle ? 1.0 : 0.0;
+    if (this.foliageMat) this.foliageMat.uniforms.uTime.value = this.totalElapsed;
+  }
+
   private tick = (): void => {
     if (this.disposed) return;
+
+    // Throttle cleanly when browser tab is hidden (zero wasted GPU cycles!)
+    if (this.tabHidden) {
+      this.lastFrameTs = performance.now();
+      this.scheduleNextFrame();
+      return;
+    }
 
     const now = performance.now();
     const rawDt = (now - this.lastFrameTs) * 0.001;
@@ -2442,25 +2818,7 @@ export class SkateGameEngine {
       this.positionActors(dt);
       this.updateSpray(dt);
       this.updateCamera(dt);
-
-      // Update key light shadow frustum centered smoothly on player
-      const sd = TRACK_PALETTES[this.trackId].sunDir;
-      this._sunDir.set(sd[0], sd[1], sd[2]).normalize();
-      this.keyLight.position.copy(this.playerRig.root.position).addScaledVector(this._sunDir, 58);
-      this.keyLight.target.position.copy(this.playerRig.root.position);
-
-      // Keep sky dome centered on camera
-      this.skyMesh.position.copy(this.camera.position);
-
-      // Update shader uniforms (pass player forward tangent for V-wake shear inside mirror puddles)
-      this.track.getFrameAtS(Math.min(this.playerS, this.track.totalLength), this._pos, this._tan, this._right);
-      this.skyMat.uniforms.uTime.value = this.totalElapsed;
-      this.oceanMat.uniforms.uTime.value = this.totalElapsed;
-      this.wetRoadMat.uniforms.uTime.value = this.totalElapsed;
-      this.wetRoadMat.uniforms.uPlayerPos.value.copy(this.playerRig.root.position);
-      this.wetRoadMat.uniforms.uPlayerFwd.value.copy(this._tan);
-      this.wetRoadMat.uniforms.uPlayerInPuddle.value = this.inPuddle ? 1.0 : 0.0;
-      if (this.foliageMat) this.foliageMat.uniforms.uTime.value = this.totalElapsed;
+      this.updateUniformsAndShadow();
 
       this.audio.updateContinuous({
         active: this.phase === 'playing',
@@ -2470,7 +2828,7 @@ export class SkateGameEngine {
         airborne: this.airborne,
       });
 
-      // Hero pass: real-time planar mirror reflection inside road puddles!
+      // Hero pass: real-time planar mirror reflection inside road puddles (REFLECT_LAYER only, 2x faster!)
       this.renderMirrorReflection();
       this.renderer.render(this.scene, this.camera);
       this.emitHud(false);
@@ -2552,15 +2910,21 @@ export class SkateGameEngine {
     this.touchHeld.slide = false;
   };
 
+  private onVisibilityChange = (): void => {
+    this.tabHidden = document.hidden;
+    if (!this.tabHidden) {
+      this.lastFrameTs = performance.now();
+    }
+  };
+
   private onResize = (): void => {
     const w = Math.max(320, this.container.clientWidth || window.innerWidth);
     const h = Math.max(240, this.container.clientHeight || window.innerHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2.5));
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(w, h);
-    const rtW = this.isSoftwareGl ? 640 : Math.max(1, this.renderer.domElement.width);
-    const rtH = this.isSoftwareGl ? 360 : Math.max(1, this.renderer.domElement.height);
+    const { w: rtW, h: rtH } = this.getMirrorRTSize();
     this.mirrorRT.setSize(rtW, rtH);
   };
 
@@ -2569,6 +2933,7 @@ export class SkateGameEngine {
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onBlur);
     window.addEventListener('resize', this.onResize);
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
   }
 
   public dispose(): void {
@@ -2579,14 +2944,17 @@ export class SkateGameEngine {
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onBlur);
     window.removeEventListener('resize', this.onResize);
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
     this.audio.dispose();
-    this.playerRig.dispose();
-    this.rivalRig.dispose();
+    if (this.playerRig) this.playerRig.dispose();
+    if (this.rivalRig) this.rivalRig.dispose();
     if (this.asphaltMaps) this.asphaltMaps.dispose();
     if (this.grassMaps) this.grassMaps.dispose();
     if (this.barkMaps) this.barkMaps.dispose();
     if (this.foliageTex) this.foliageTex.dispose();
     if (this.curbTex) this.curbTex.dispose();
+    if (this.chevRightTex) this.chevRightTex.dispose();
+    if (this.chevLeftTex) this.chevLeftTex.dispose();
     for (const p of this.treeProtos) {
       p.woodGeo.dispose();
       p.canopyGeo.dispose();
@@ -2596,17 +2964,19 @@ export class SkateGameEngine {
       this.shrubGeo.dispose();
       this.shrubGeo = null;
     }
-    this.fanTex.dispose();
-    this.roosterTex.dispose();
-    this.dropletTex.dispose();
-    this.wakeTex.dispose();
-    this.contactShadowTex.dispose();
-    this.barrierTex.dispose();
-    this.mirrorRT.dispose();
-    this.pmremGenerator.dispose();
-    this.renderer.dispose();
-    if (this.renderer.domElement.parentNode === this.container) {
-      this.container.removeChild(this.renderer.domElement);
+    if (this.fanTex) this.fanTex.dispose();
+    if (this.roosterTex) this.roosterTex.dispose();
+    if (this.dropletTex) this.dropletTex.dispose();
+    if (this.wakeTex) this.wakeTex.dispose();
+    if (this.contactShadowTex) this.contactShadowTex.dispose();
+    if (this.barrierTex) this.barrierTex.dispose();
+    if (this.mirrorRT) this.mirrorRT.dispose();
+    if (this.pmremGenerator) this.pmremGenerator.dispose();
+    if (this.renderer) {
+      this.renderer.dispose();
+      if (this.renderer.domElement.parentNode === this.container) {
+        this.container.removeChild(this.renderer.domElement);
+      }
     }
   }
 }
