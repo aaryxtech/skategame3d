@@ -16,6 +16,7 @@ import {
   type VehicleKind,
 } from './models';
 import {
+  bakeSkyTexture,
   createAsphaltPBRMaps,
   createBarkMaps,
   createBarrierTexture,
@@ -30,7 +31,8 @@ import {
   createMountainMaterial,
   createOceanMaterial,
   createRoosterTailTexture,
-  createSkyMaterial,
+  createSeamlessNoiseTexture,
+  createSkyDisplayMaterial,
   createWakeFoamTexture,
   createWaterFanTexture,
   createWaterSheetMaterial,
@@ -153,6 +155,10 @@ export class SkateGameEngine {
   private worldGroup = new THREE.Group();
   private skyMesh!: THREE.Mesh;
   private skyMat!: THREE.ShaderMaterial;
+  private skyRT: THREE.WebGLRenderTarget | null = null;
+  private bakedSkyTrackId: TrackId | null = null;
+  private roadNoiseTex: THREE.DataTexture | null = null;
+  private _prevCarShadowVis: boolean[] = [];
   private oceanMesh!: THREE.Mesh;
   private oceanMat!: THREE.ShaderMaterial;
   private roadMesh!: THREE.Mesh;
@@ -451,11 +457,12 @@ export class SkateGameEngine {
   }
 
   private getMirrorRTSize(): { w: number; h: number } {
-    if (this.isSoftwareGl) return { w: 640, h: 360 };
+    if (this.isSoftwareGl) return { w: 512, h: 288 };
     const bufW = Math.max(1, this.renderer.domElement.width);
     const bufH = Math.max(1, this.renderer.domElement.height);
     const aspect = bufW / bufH;
-    const rtW = Math.min(bufW, 1280);
+    // Cap mirror RT at 960px wide: razor-sharp on wet puddles while cutting fill-rate ~44%!
+    const rtW = Math.min(bufW, 960);
     const rtH = Math.max(1, Math.round(rtW / aspect));
     return { w: rtW, h: rtH };
   }
@@ -471,8 +478,8 @@ export class SkateGameEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
-    // Smart DPR cap at 2.0 (crisp Retina/4K look without melting 3x-4x mobile displays)
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    // Smart DPR cap at 1.5x: crisp Retina sharpness without melting laptop iGPUs / mobile GPUs
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.setSize(w, h);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -525,6 +532,9 @@ export class SkateGameEngine {
     this.dropletTex.anisotropy = aniso;
     this.wakeTex = createWakeFoamTexture();
     this.wakeTex.anisotropy = aniso;
+    if (!this.roadNoiseTex) {
+      this.roadNoiseTex = createSeamlessNoiseTexture();
+    }
   }
 
   private initWorldTextures(): void {
@@ -577,14 +587,15 @@ export class SkateGameEngine {
     this.renderer.toneMappingExposure = pal.exposure;
 
     this._sunDir.set(pal.sunDir[0], pal.sunDir[1], pal.sunDir[2]).normalize();
-    this.skyMat.uniforms.uZenith.value.set(pal.skyZenith);
-    this.skyMat.uniforms.uMid.value.set(pal.skyMid);
-    this.skyMat.uniforms.uHorizon.value.set(pal.skyHorizon);
+    if (this.bakedSkyTrackId !== this.trackId || !this.skyRT) {
+      const nextSkyRT = bakeSkyTexture(this.renderer, pal, this.isSoftwareGl);
+      if (this.skyRT) this.skyRT.dispose();
+      this.skyRT = nextSkyRT;
+      this.bakedSkyTrackId = this.trackId;
+      this.skyMat.uniforms.uSkyTex.value = this.skyRT.texture;
+    }
     this.skyMat.uniforms.uSunColor.value.set(pal.sunColor);
     this.skyMat.uniforms.uSunDir.value.copy(this._sunDir);
-    this.skyMat.uniforms.uCloudBright.value.set(pal.cloudBright);
-    this.skyMat.uniforms.uCloudShadow.value.set(pal.cloudShadow);
-    this.skyMat.uniforms.uCloudRim.value.set(pal.cloudRim);
 
     this.oceanMat.uniforms.uDeep.value.set(pal.oceanDeep);
     this.oceanMat.uniforms.uShallow.value.set(pal.oceanShallow);
@@ -626,14 +637,16 @@ export class SkateGameEngine {
 
   private setupSkyAndOcean(): void {
     const pal = TRACK_PALETTES[this.trackId];
-    this.skyMat = createSkyMaterial(pal);
-    this.skyMesh = new THREE.Mesh(new THREE.SphereGeometry(1650, 64, 40), this.skyMat);
+    this.skyRT = bakeSkyTexture(this.renderer, pal, this.isSoftwareGl);
+    this.bakedSkyTrackId = this.trackId;
+    this.skyMat = createSkyDisplayMaterial(pal, this.skyRT.texture);
+    this.skyMesh = new THREE.Mesh(new THREE.SphereGeometry(1650, 48, 28), this.skyMat);
     this.skyMesh.renderOrder = -100;
     this.skyMesh.layers.enable(REFLECT_LAYER);
     this.scene.add(this.skyMesh);
 
     this.oceanMat = createOceanMaterial(pal);
-    this.oceanMesh = new THREE.Mesh(new THREE.PlaneGeometry(6200, 6200, 72, 72), this.oceanMat);
+    this.oceanMesh = new THREE.Mesh(new THREE.PlaneGeometry(6200, 6200, 48, 48), this.oceanMat);
     this.oceanMesh.rotation.x = -Math.PI / 2;
     this.oceanMesh.position.set(1100, -14, -900);
     this.scene.add(this.oceanMesh);
@@ -897,7 +910,8 @@ export class SkateGameEngine {
       tr.puddleMaskTex,
       this.mirrorRT.texture,
       this.asphaltMaps,
-      tr.totalLength
+      tr.totalLength,
+      this.roadNoiseTex ?? undefined
     );
     this.wetRoadMat.uniforms.uRoadWidth.value = tr.roadWidth;
     if (this.fanLeftMat) this.fanLeftMat.uniforms.uSunColor.value.set(pal.sunColor);
@@ -2706,8 +2720,12 @@ export class SkateGameEngine {
     this.wakeInst.visible = false;
     this.playerRig.shadow.visible = false;
     this.rivalRig.shadow.visible = false;
-    const prevCarShadowVis = this.traffic.map((c) => c.shadow.visible);
-    for (const c of this.traffic) c.shadow.visible = false;
+    const prevVis = this._prevCarShadowVis;
+    prevVis.length = this.traffic.length;
+    for (let i = 0; i < this.traffic.length; i++) {
+      prevVis[i] = this.traffic[i].shadow.visible;
+      this.traffic[i].shadow.visible = false;
+    }
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.clippingPlanes = [this.mirrorClipPlane];
 
@@ -2728,7 +2746,7 @@ export class SkateGameEngine {
       this.playerRig.shadow.visible = prevPShadowVis;
       this.rivalRig.shadow.visible = prevRShadowVis;
       for (let i = 0; i < this.traffic.length; i++) {
-        this.traffic[i].shadow.visible = prevCarShadowVis[i];
+        this.traffic[i].shadow.visible = prevVis[i];
       }
     }
   }
@@ -2944,7 +2962,7 @@ export class SkateGameEngine {
     const h = Math.max(240, this.container.clientHeight || window.innerHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.setSize(w, h);
     const { w: rtW, h: rtH } = this.getMirrorRTSize();
     this.mirrorRT.setSize(rtW, rtH);
@@ -2993,6 +3011,8 @@ export class SkateGameEngine {
     if (this.contactShadowTex) this.contactShadowTex.dispose();
     if (this.barrierTex) this.barrierTex.dispose();
     if (this.mirrorRT) this.mirrorRT.dispose();
+    if (this.skyRT) this.skyRT.dispose();
+    if (this.roadNoiseTex) this.roadNoiseTex.dispose();
     if (this.pmremGenerator) this.pmremGenerator.dispose();
     if (this.renderer) {
       this.renderer.dispose();

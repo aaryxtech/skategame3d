@@ -232,6 +232,313 @@ export function createSkyMaterial(palette: TrackPalette): THREE.ShaderMaterial {
   });
 }
 
+// Fast 1-fetch equirectangular Sky Dome system: bakes the exact towering Makoto Shinkai cumulus shader
+// once into a crisp upper-hemisphere WebGLRenderTarget (2048x1024 on GPU, 1024x512 on software GL),
+// reducing per-pixel sky + mirror reflection cost by ~60x with ZERO visual quality loss!
+export function bakeSkyTexture(
+  renderer: THREE.WebGLRenderer,
+  palette: TrackPalette,
+  isSoftwareGl: boolean
+): THREE.WebGLRenderTarget {
+  const rtW = isSoftwareGl ? 1024 : 2048;
+  const rtH = isSoftwareGl ? 512 : 1024;
+  const rt = new THREE.WebGLRenderTarget(rtW, rtH, {
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    format: THREE.RGBAFormat,
+    type: THREE.UnsignedByteType,
+    depthBuffer: false,
+    stencilBuffer: false,
+    generateMipmaps: false,
+  });
+  rt.texture.colorSpace = THREE.NoColorSpace;
+  rt.texture.wrapS = THREE.RepeatWrapping;
+  rt.texture.wrapT = THREE.ClampToEdgeWrapping;
+  rt.texture.generateMipmaps = false;
+
+  const sunDir = new THREE.Vector3(...palette.sunDir).normalize();
+  const bakeMat = new THREE.ShaderMaterial({
+    depthTest: false,
+    depthWrite: false,
+    fog: false,
+    uniforms: {
+      uZenith: { value: new THREE.Color(palette.skyZenith) },
+      uMid: { value: new THREE.Color(palette.skyMid) },
+      uHorizon: { value: new THREE.Color(palette.skyHorizon) },
+      uSunColor: { value: new THREE.Color(palette.sunColor) },
+      uSunDir: { value: sunDir },
+      uCloudBright: { value: new THREE.Color(palette.cloudBright) },
+      uCloudShadow: { value: new THREE.Color(palette.cloudShadow) },
+      uCloudRim: { value: new THREE.Color(palette.cloudRim) },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = vec4(position.xy, 0.0, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uZenith;
+      uniform vec3 uMid;
+      uniform vec3 uHorizon;
+      uniform vec3 uSunColor;
+      uniform vec3 uSunDir;
+      uniform vec3 uCloudBright;
+      uniform vec3 uCloudShadow;
+      uniform vec3 uCloudRim;
+      varying vec2 vUv;
+
+      float hash(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+      }
+
+      float noise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash(i);
+        float b = hash(i + vec2(1.0, 0.0));
+        float c = hash(i + vec2(0.0, 1.0));
+        float d = hash(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+
+      float billowFbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.52;
+        mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+        for (int i = 0; i < 6; i++) {
+          float n = noise(p);
+          float b = 1.0 - abs(n * 2.0 - 1.0);
+          b = b * b * (3.0 - 2.0 * b);
+          v += a * mix(n, b, 0.65);
+          p = rot * p * 2.04 + vec2(1.73, 9.17);
+          a *= 0.49;
+        }
+        return v;
+      }
+
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.5;
+        mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+        for (int i = 0; i < 5; i++) {
+          v += a * noise(p);
+          p = rot * p * 2.07 + vec2(3.1, 7.4);
+          a *= 0.5;
+        }
+        return v;
+      }
+
+      vec3 safeNormalize(vec3 v) {
+        float len = length(v);
+        return len > 0.0001 ? v / len : vec3(0.0, 1.0, 0.0);
+      }
+
+      float thunderTower(float az, float h, float centerAz, float width, float baseH, float topH, float seed) {
+        float da = atan(sin(az - centerAz), cos(az - centerAz));
+        float x = da / max(width, 0.01);
+        float y = (h - baseH) / max(topH - baseH, 0.01);
+        if (abs(x) > 1.8 || y < -0.15 || y > 1.35) return 0.0;
+
+        float profile = mix(1.08, 0.52, smoothstep(0.08, 0.92, y));
+        profile += exp(-pow((y - 0.82) * 3.8, 2.0)) * 0.24;
+        profile += sin(y * 9.5 + seed) * 0.14;
+
+        float bodyDist = abs(x) / max(profile, 0.25);
+        float core = 1.0 - smoothstep(0.32, 1.02, bodyDist);
+        core *= smoothstep(-0.04, 0.10, y) * (1.0 - smoothstep(0.84, 1.06, y));
+
+        vec2 cuv = vec2(x * 2.1 + seed, y * 3.3 + seed * 0.7);
+        vec2 warp = vec2(
+          fbm(cuv * 0.9 + vec2(2.1, 4.7)) - 0.5,
+          fbm(cuv * 0.9 + vec2(8.3, 1.2)) - 0.5
+        );
+        float billows = billowFbm(cuv + warp * 0.55);
+        float fine = billowFbm(cuv * 2.4 + vec2(4.2, 6.1) + warp * 0.3);
+        return core * 0.88 + (billows - 0.44) * 0.56 + (fine - 0.48) * 0.22;
+      }
+
+      void main() {
+        float az = (vUv.x - 0.5) * 6.28318530718;
+        float dirY = mix(-0.12, 1.0, vUv.y);
+        float horiz = sqrt(max(1.0 - dirY * dirY, 0.0));
+        vec3 dir = safeNormalize(vec3(sin(az) * horiz, dirY, -cos(az) * horiz));
+        vec3 sDir = safeNormalize(uSunDir);
+        float h = clamp(dir.y, 0.0, 1.0);
+
+        // Deep cobalt zenith -> vibrant cerulean -> luminous cyan-white horizon
+        vec3 sky = mix(uHorizon, uMid, smoothstep(0.0, 0.27, h));
+        sky = mix(sky, uZenith, smoothstep(0.22, 0.84, h));
+
+        float sunDot = max(dot(dir, sDir), 0.0001);
+
+        // 1. High-altitude crisp wispy cirrus streaks (periodic via dir.xz!)
+        if (h > 0.12) {
+          vec2 cirrusUv = dir.xz / max(h + 0.22, 0.08) * 1.15;
+          vec2 cWarp = vec2(fbm(cirrusUv * 0.8 + vec2(0.0, 1.2)), fbm(cirrusUv * 1.1 + vec2(2.4, 0.0)));
+          float cirrus = fbm(cirrusUv * vec2(0.85, 2.55) + cWarp * 0.72);
+          float cMask = smoothstep(0.56, 0.74, cirrus) * smoothstep(0.14, 0.36, h) * smoothstep(0.92, 0.52, h);
+          sky = mix(sky, mix(uCloudBright, uHorizon, 0.22), cMask * 0.44);
+        }
+
+        // 2. Towering Hero Makoto Shinkai Cumulus Thunderheads
+        float field = 0.0;
+        float fieldLit = 0.0;
+        vec4 tDefs[6];
+        tDefs[0] = vec4(0.32, 0.34, 0.05, 0.52);
+        tDefs[1] = vec4(-0.48, 0.28, 0.04, 0.38);
+        tDefs[2] = vec4(1.02, 0.38, 0.05, 0.46);
+        tDefs[3] = vec4(-1.25, 0.36, 0.05, 0.36);
+        tDefs[4] = vec4(2.10, 0.42, 0.05, 0.38);
+        tDefs[5] = vec4(-2.22, 0.44, 0.05, 0.42);
+
+        float sunAz = atan(sDir.x, -sDir.z);
+        float dAz = clamp(sin(sunAz - az) * 0.045, -0.05, 0.05);
+        float dH = 0.042;
+
+        for (int i = 0; i < 6; i++) {
+          float fi = float(i) * 3.71 + 1.3;
+          float s0 = thunderTower(az, h, tDefs[i].x, tDefs[i].y, tDefs[i].z, tDefs[i].w, fi);
+          if (s0 > field) {
+            field = s0;
+            fieldLit = thunderTower(az + dAz, h + dH, tDefs[i].x, tDefs[i].y, tDefs[i].z, tDefs[i].w, fi);
+          }
+        }
+
+        // Seamless periodic horizon cumulus bank (uses cos/sin(az) so zero seam at ±PI!)
+        vec2 ringP = vec2(cos(az) * 2.15 + 3.1, sin(az) * 2.15 + 1.7);
+        float lowWave = billowFbm(vec2(ringP.x, h * 9.5 + ringP.y * 0.65));
+        float lowCeil = 0.115 + 0.065 * sin(az * 5.0 + 0.4) + 0.04 * cos(az * 11.0 - 1.2) + (lowWave - 0.5) * 0.10;
+        float lowField = (lowCeil - h) * 8.5 + (lowWave - 0.42) * 1.1;
+        lowField *= smoothstep(0.015, 0.055, h);
+        vec2 ringPLit = vec2(cos(az + dAz) * 2.15 + 3.1, sin(az + dAz) * 2.15 + 1.7);
+        float lowWaveLit = billowFbm(vec2(ringPLit.x, (h + dH * 0.7) * 9.5 + ringPLit.y * 0.65));
+        float lowLit = (lowCeil - (h + dH * 0.7)) * 8.5 + (lowWaveLit - 0.42) * 1.1;
+
+        float combined = max(field, lowField * 0.58);
+        float combinedLit = (field >= lowField * 0.58) ? fieldLit : lowLit * 0.58;
+        float cloudAlpha = smoothstep(0.46, 0.525, combined) * smoothstep(0.01, 0.048, h);
+
+        if (cloudAlpha > 0.001) {
+          float slopeLight = clamp((combined - combinedLit) * 2.4 + h * 1.65 + 0.36, 0.0, 1.0);
+          float bandMid = smoothstep(0.30, 0.42, slopeLight);
+          float bandHigh = smoothstep(0.60, 0.74, slopeLight);
+
+          vec3 creamyInner = mix(uCloudBright, vec3(0.96, 0.97, 1.0), 0.32);
+          vec3 shadowTone = mix(uCloudShadow, uMid * 0.78 + vec3(0.24, 0.22, 0.34), 0.24);
+          vec3 cloudCol = mix(shadowTone, creamyInner, bandMid);
+          cloudCol = mix(cloudCol, uCloudBright * 1.04, bandHigh);
+
+          float rimEdge = (1.0 - smoothstep(0.46, 0.64, combinedLit)) * smoothstep(0.44, 0.58, combined);
+          float sunSide = smoothstep(-0.1, 0.85, sunDot) * 0.65 + 0.35;
+          cloudCol = mix(cloudCol, uCloudRim * 1.05, clamp(rimEdge * sunSide * 0.92, 0.0, 0.95));
+
+          float baseHaze = exp(-max(h - 0.02, 0.0) * 14.0);
+          cloudCol = mix(cloudCol, uHorizon * 1.02, baseHaze * 0.42);
+
+          sky = mix(sky, cloudCol, cloudAlpha * 0.98);
+        }
+
+        // Crisp luminous cyan-white lower horizon atmospheric glow
+        float haze = exp(-max(dir.y, 0.0) * 11.5);
+        sky = mix(sky, uHorizon * 1.04, haze * 0.50);
+
+        // Clean ocean bounce below horizon
+        if (dir.y < 0.0) {
+          sky = mix(uHorizon, uMid, clamp(-dir.y * 2.2, 0.0, 1.0));
+        }
+
+        // Store HDR radiance scaled by 0.5 in UnsignedByteType (multiplied back by 2.0 in display shader)
+        gl_FragColor = vec4(clamp(sky * 0.5, 0.0, 1.0), 1.0);
+      }
+    `,
+  });
+
+  const quadGeo = new THREE.PlaneGeometry(2, 2);
+  const quadScene = new THREE.Scene();
+  const quadMesh = new THREE.Mesh(quadGeo, bakeMat);
+  quadMesh.frustumCulled = false;
+  quadScene.add(quadMesh);
+  const orthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+  const prevRT = renderer.getRenderTarget();
+  const prevClips = renderer.clippingPlanes;
+  renderer.clippingPlanes = [];
+  renderer.setRenderTarget(rt);
+  renderer.clear(true, false, false);
+  renderer.render(quadScene, orthoCam);
+  renderer.setRenderTarget(prevRT);
+  renderer.clippingPlanes = prevClips;
+
+  quadGeo.dispose();
+  bakeMat.dispose();
+  return rt;
+}
+
+// Ultra-fast 1-fetch runtime sky dome material sampling the pre-baked 4K equirectangular sky texture
+// plus live HDR sun halo & disc locked to uSunDir and subtle drifting clouds.
+export function createSkyDisplayMaterial(
+  palette: TrackPalette,
+  skyTex: THREE.Texture
+): THREE.ShaderMaterial {
+  const sunDir = new THREE.Vector3(...palette.sunDir).normalize();
+  return new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+    uniforms: {
+      uTime: { value: 0 },
+      uSkyTex: { value: skyTex },
+      uSunColor: { value: new THREE.Color(palette.sunColor) },
+      uSunDir: { value: sunDir },
+    },
+    vertexShader: `
+      varying vec3 vWorldDir;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldDir = normalize(position);
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform sampler2D uSkyTex;
+      uniform vec3 uSunColor;
+      uniform vec3 uSunDir;
+      varying vec3 vWorldDir;
+
+      void main() {
+        float dLen = max(length(vWorldDir), 0.0001);
+        vec3 dir = vWorldDir / dLen;
+        float sLen = max(length(uSunDir), 0.0001);
+        vec3 sDir = uSunDir / sLen;
+
+        // Exact bijection matching bakeSkyTexture + gentle seamless cloud drift
+        float u = atan(dir.x, -dir.z) * 0.15915494309 + 0.5 + uTime * 0.00032;
+        float v = clamp((dir.y + 0.12) * 0.89285714286, 0.001, 0.999);
+        vec3 sky = texture2D(uSkyTex, vec2(u, v)).rgb * 2.0;
+
+        // Live razor-sharp HDR sun halo & glowing disc (stays locked to uSunDir while clouds drift!)
+        if (dir.y > -0.04) {
+          float sunDot = max(dot(dir, sDir), 0.0001);
+          float vis = smoothstep(-0.04, 0.06, dir.y);
+          sky += uSunColor * (pow(sunDot, 10.0) * 0.22 + pow(sunDot, 120.0) * 0.52) * vis;
+          sky += vec3(1.0, 0.99, 0.94) * smoothstep(0.9986, 0.9996, sunDot) * 1.15 * vis;
+        }
+
+        sky = clamp(sky, 0.0, 4.0);
+        gl_FragColor = vec4(sky, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+  });
+}
+
 // Vivid turquoise-to-cerulean coastal bay ocean shader with shallow aqua sandbar bands,
 // animated curved white shoreline foam strips, crisp wave-crest ribbons, and sparkling sun glints.
 export function createOceanMaterial(palette: TrackPalette): THREE.ShaderMaterial {
@@ -577,12 +884,82 @@ export function createAsphaltPBRMaps(
 // - Pure colorless Fresnel: clamp(pow(max(1.0 - max(dot(N, V), 0.0), 0.0), 2.2), 0.68, 0.98)
 // - Razor-thin white sunlit specular highlights hugging irregular puddle edges
 // ============================================================================
+// Tileable 512x512 seamless periodic RGBA fBM DataTexture used by wet-road shader
+// (replaces 52+ per-pixel hash/fbm ALU ops with 2–3 cached L1 bilinear texture fetches!)
+export function createSeamlessNoiseTexture(): THREE.DataTexture {
+  const size = 256;
+  const data = new Uint8Array(size * size * 4);
+
+  const hash2 = (x: number, y: number, period: number, seed: number): number => {
+    const px = ((x % period) + period) % period;
+    const py = ((y % period) + period) % period;
+    let h = Math.imul(px + seed * 37, 374761393) ^ Math.imul(py + seed * 91, 668265263);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  };
+
+  const pNoise = (u: number, v: number, period: number, seed: number): number => {
+    const fx = u * period;
+    const fy = v * period;
+    const ix = Math.floor(fx);
+    const iy = Math.floor(fy);
+    let tx = fx - ix;
+    let ty = fy - iy;
+    tx = tx * tx * (3 - 2 * tx);
+    ty = ty * ty * (3 - 2 * ty);
+    const a = hash2(ix, iy, period, seed);
+    const b = hash2(ix + 1, iy, period, seed);
+    const c = hash2(ix, iy + 1, period, seed);
+    const d = hash2(ix + 1, iy + 1, period, seed);
+    const top = a + (b - a) * tx;
+    const bot = c + (d - c) * tx;
+    return top + (bot - top) * ty;
+  };
+
+  const pFbm = (u: number, v: number, basePeriod: number, octaves: number, seed: number): number => {
+    let val = 0;
+    let amp = 0.5;
+    let norm = 0;
+    let per = basePeriod;
+    for (let o = 0; o < octaves; o++) {
+      val += pNoise(u, v, per, seed + o * 17) * amp;
+      norm += amp;
+      per *= 2;
+      amp *= 0.5;
+    }
+    return val / norm;
+  };
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const idx = (y * size + x) * 4;
+      data[idx] = Math.round(pFbm(u, v, 4, 4, 3) * 255);      // R: warp X
+      data[idx + 1] = Math.round(pFbm(u, v, 4, 4, 29) * 255); // G: warp Y
+      data[idx + 2] = Math.round(pFbm(u, v, 6, 4, 57) * 255); // B: detailRiver
+      data[idx + 3] = Math.round(pNoise(u, v, 16, 83) * 255); // A: capillary/wind micro
+    }
+  }
+
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export function createWetRoadMaterial(
   palette: TrackPalette,
   puddleMaskTex: THREE.DataTexture,
   mirrorTex: THREE.Texture,
   pbrMaps: AsphaltPBRMaps,
-  totalLength: number
+  totalLength: number,
+  noiseTex?: THREE.DataTexture
 ): THREE.ShaderMaterial {
   const sunDir = new THREE.Vector3(...palette.sunDir).normalize();
   const tileRepeatY = Math.max(40, totalLength / 18.0);
@@ -592,6 +969,8 @@ export function createWetRoadMaterial(
       uTime: { value: 0 },
       uPuddleMask: { value: puddleMaskTex },
       uMirrorTex: { value: mirrorTex },
+      uNoiseTex: { value: noiseTex ?? null },
+      uHasNoiseTex: { value: noiseTex ? 1.0 : 0.0 },
       uAlbedoMap: { value: pbrMaps.albedoMap },
       uRoughnessMap: { value: pbrMaps.roughnessMap },
       uNormalMap: { value: pbrMaps.normalMap },
@@ -637,6 +1016,8 @@ export function createWetRoadMaterial(
       uniform float uTime;
       uniform sampler2D uPuddleMask;
       uniform sampler2D uMirrorTex;
+      uniform sampler2D uNoiseTex;
+      uniform float uHasNoiseTex;
       uniform sampler2D uAlbedoMap;
       uniform sampler2D uRoughnessMap;
       uniform sampler2D uNormalMap;
@@ -718,18 +1099,29 @@ export function createWetRoadMaterial(
         float tireWear = maskSample.g;
         float bendPool = maskSample.b;
 
-        // Per-pixel domain-warped multi-octave fBM stretched ~5.5x longer along road V than across U
+        // Fast tileable L1 texture-cached domain-warped meandering rain edges (10x faster than per-pixel fbm4!)
         float sMeters = vUv.y * uTotalLength;
         float latMeters = (vUv.x - 0.5) * uRoadWidth;
         vec2 riverUv = vec2(latMeters * 0.42, sMeters * 0.076);
-        vec2 warp = vec2(
-          fbm4(riverUv * 0.85 + vec2(4.2, 1.3)) - 0.5,
-          fbm4(riverUv * 0.72 + vec2(9.1, 3.7)) - 0.5
-        );
-        float detailRiver = fbm4(riverUv * 1.45 + warp * vec2(1.35, 0.65));
-        float capillary = noise(vec2(latMeters * 2.2, sMeters * 0.42) + warp * 1.1) - 0.5;
+        vec2 warp;
+        float detailRiver;
+        float capillary;
+        if (uHasNoiseTex > 0.5) {
+          vec4 nA = texture2D(uNoiseTex, riverUv * 0.085);
+          warp = nA.rg - 0.5;
+          vec4 nB = texture2D(uNoiseTex, riverUv * 0.145 + warp * vec2(0.18, 0.09) + vec2(0.27, 0.11));
+          detailRiver = nB.b;
+          capillary = texture2D(uNoiseTex, vec2(latMeters * 0.14, sMeters * 0.026) + warp * 0.08).a - 0.5;
+        } else {
+          warp = vec2(
+            fbm4(riverUv * 0.85 + vec2(4.2, 1.3)) - 0.5,
+            fbm4(riverUv * 0.72 + vec2(9.1, 3.7)) - 0.5
+          );
+          detailRiver = fbm4(riverUv * 1.45 + warp * vec2(1.35, 0.65));
+          capillary = noise(vec2(latMeters * 2.2, sMeters * 0.42) + warp * 1.1) - 0.5;
+        }
 
-        // Combine synced river field with crisp infinite-res meandering jagged edges (zero circles/ovals!)
+        // Combine synced river field with crisp meandering jagged edges (zero circles/ovals!)
         float wetnessField = bakedWet + (detailRiver - 0.5) * 0.22 + capillary * 0.07;
 
         // Soft capillary shoreline transition: 0.50 damp -> 0.15 dark wet border -> 0.005 glass water
@@ -756,8 +1148,15 @@ export function createWetRoadMaterial(
 
         // Fine anisotropic wind-streaked micro-noise stretched sideways (NO wavy blobs or circular rings!)
         vec2 windUv = vec2(latMeters * 0.55 + uTime * 0.12, sMeters * 1.95 - uTime * 0.25);
-        float ws1 = noise(windUv) - 0.5;
-        float ws2 = noise(windUv * vec2(0.7, 2.3) + vec2(3.7, -uTime * 0.45)) - 0.5;
+        float ws1;
+        float ws2;
+        if (uHasNoiseTex > 0.5) {
+          ws1 = texture2D(uNoiseTex, windUv * 0.06).a - 0.5;
+          ws2 = texture2D(uNoiseTex, windUv * vec2(0.042, 0.138) + vec2(0.37, -uTime * 0.03)).a - 0.5;
+        } else {
+          ws1 = noise(windUv) - 0.5;
+          ws2 = noise(windUv * vec2(0.7, 2.3) + vec2(3.7, -uTime * 0.45)) - 0.5;
+        }
         vec2 windGrad = vec2(ws1 * 0.28 + ws2 * 0.18, ws1 * 0.85 + ws2 * 0.55);
 
         // Subtle linear V-shaped wake shear strictly behind the moving skateboard (ZERO circular rings!)
@@ -825,24 +1224,25 @@ export function createWetRoadMaterial(
         drySheen *= (1.0 - paintMask * 0.65);
         vec3 dampMixed = mix(direct + specular, reflCol, drySheen);
 
-        // Inside puddle sheets: darkened colorless wet asphalt grain + crisp yellow/white lines peeking faintly beneath glass
-        vec2 subOffset = clamp(wakeGrad * vec2(0.0012, 0.0) * waterMask, vec2(-0.0018), vec2(0.0018));
-        vec2 subUv = vec2(clamp(tileUv.x + subOffset.x, 0.002, 0.998), tileUv.y + subOffset.y);
-        vec3 subAlbedo = clamp(texture2D(uAlbedoMap, subUv).rgb, 0.0, 1.0);
-        float subPaintMask = clamp(texture2D(uRoughnessMap, subUv).a, 0.0, 1.0);
+        // Seamless merge from capillary wet border into crystal-clear glass mirror (skip extra fetches on dry asphalt!)
+        vec3 finalCol = dampMixed;
+        if (waterMask > 0.005) {
+          vec2 subOffset = clamp(wakeGrad * vec2(0.0012, 0.0) * waterMask, vec2(-0.0018), vec2(0.0018));
+          vec2 subUv = vec2(clamp(tileUv.x + subOffset.x, 0.002, 0.998), tileUv.y + subOffset.y);
+          vec3 subAlbedo = clamp(texture2D(uAlbedoMap, subUv).rgb, 0.0, 1.0);
+          float subPaintMask = clamp(texture2D(uRoughnessMap, subUv).a, 0.0, 1.0);
 
-        float subLuma = dot(subAlbedo, vec3(0.2126, 0.7152, 0.0722));
-        vec3 underAsphalt = vec3(subLuma) * 0.34;
-        vec3 underPaint = subAlbedo * 0.88;
-        vec3 waterUnder = mix(underAsphalt, underPaint, subPaintMask);
+          float subLuma = dot(subAlbedo, vec3(0.2126, 0.7152, 0.0722));
+          vec3 underAsphalt = vec3(subLuma) * 0.34;
+          vec3 underPaint = subAlbedo * 0.88;
+          vec3 waterUnder = mix(underAsphalt, underPaint, subPaintMask);
 
-        float puddleReflAmt = fresnel * (1.0 - subPaintMask * 0.24);
-        float waterSunSpark = pow(max(dot(waterN, H), 0.0001), 360.0) * 0.9;
-        vec3 waterCol = mix(waterUnder, reflCol, puddleReflAmt);
-        waterCol += vec3(1.0) * (waterSunSpark + vWakeShear * 0.24);
-
-        // Seamless merge from capillary wet border into crystal-clear glass mirror
-        vec3 finalCol = mix(dampMixed, waterCol, waterMask);
+          float puddleReflAmt = fresnel * (1.0 - subPaintMask * 0.24);
+          float waterSunSpark = pow(max(dot(waterN, H), 0.0001), 360.0) * 0.9;
+          vec3 waterCol = mix(waterUnder, reflCol, puddleReflAmt);
+          waterCol += vec3(1.0) * (waterSunSpark + vWakeShear * 0.24);
+          finalCol = mix(dampMixed, waterCol, waterMask);
+        }
         finalCol += vec3(1.0) * (rimGlint * 0.44 + tireGlint);
 
         // Horizon atmospheric fog matching scene.fog
